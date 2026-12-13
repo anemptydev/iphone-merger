@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
     QCheckBox,
+    QComboBox,
     QDialog,
     QDialogButtonBox,
     QFileDialog,
@@ -28,6 +29,7 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QScrollArea,
+    QSpinBox,
     QSplitter,
     QTabWidget,
     QTextEdit,
@@ -36,11 +38,12 @@ from PySide6.QtWidgets import (
 )
 
 from engine import (
+    GROUPING_MODES,
     ExportResult,
     SubGroup,
     VideoClip,
     VideoGroup,
-    build_initial_groups,
+    build_groups,
     build_output_filename,
     check_ffmpeg_tools,
     export_subgroup,
@@ -170,6 +173,73 @@ QLabel#mutedText {
     color: #9ca3af;
     font-size: 12px;
 }
+QLabel#badgeCameraDJI {
+    background-color: #164e63;
+    color: #67e8f9;
+    padding: 2px 7px;
+    border-radius: 4px;
+    font-weight: 600;
+    font-size: 11px;
+}
+QLabel#badgeCameraIPhone {
+    background-color: #1e3a8a;
+    color: #93c5fd;
+    padding: 2px 7px;
+    border-radius: 4px;
+    font-weight: 600;
+    font-size: 11px;
+}
+QLabel#badgeCameraOther {
+    background-color: #272a34;
+    color: #d1d5db;
+    padding: 2px 7px;
+    border-radius: 4px;
+    font-weight: 600;
+    font-size: 11px;
+}
+QLabel#badgeDate {
+    background-color: #232732;
+    color: #9ca3af;
+    padding: 2px 7px;
+    border-radius: 4px;
+    font-size: 11px;
+}
+QLabel#badgeDateWarn {
+    background-color: #451a03;
+    border: 1px solid #d97706;
+    color: #fbbf24;
+    padding: 2px 7px;
+    border-radius: 4px;
+    font-weight: 600;
+    font-size: 11px;
+}
+QFrame#batchBar {
+    background-color: #1d2028;
+    border: 1px solid #2e3340;
+    border-radius: 8px;
+}
+QComboBox, QSpinBox {
+    background-color: #222630;
+    border: 1px solid #383e4c;
+    border-radius: 6px;
+    padding: 4px 10px;
+    color: #eef0f4;
+    min-height: 22px;
+}
+QComboBox:hover, QSpinBox:hover {
+    border-color: #4f586c;
+}
+QComboBox:disabled, QSpinBox:disabled {
+    background-color: #1a1d24;
+    color: #6b7280;
+    border-color: #282c34;
+}
+QComboBox QAbstractItemView {
+    background-color: #222630;
+    border: 1px solid #383e4c;
+    color: #eef0f4;
+    selection-background-color: #2563eb;
+}
 QScrollArea {
     border: none;
     background: transparent;
@@ -190,15 +260,20 @@ QProgressBar::chunk {
 
 class ScanWorker(QThread):
     progress = Signal(int, int, str)
-    finished_scan = Signal(list)
+    finished_scan = Signal(object, list)
 
-    def __init__(self, folder: Path):
+    def __init__(self, folder: Path, existing_paths: Optional[set[Path]] = None):
         super().__init__()
         self.folder = folder
+        self.existing_paths = existing_paths or set()
 
     def run(self) -> None:
-        clips = scan_folder(self.folder, progress_cb=lambda i, t, n: self.progress.emit(i, t, n))
-        self.finished_scan.emit(clips)
+        clips = scan_folder(
+            self.folder,
+            progress_cb=lambda i, t, n: self.progress.emit(i, t, n),
+            existing_paths=self.existing_paths,
+        )
+        self.finished_scan.emit(self.folder, clips)
 
 
 class ThumbWorker(QThread):
@@ -218,6 +293,8 @@ class ThumbWorker(QThread):
             futures = {pool.submit(generate_clip_thumbnails, clip): clip for clip in self.clips}
             for fut in as_completed(futures):
                 if self._stop:
+                    for pending in futures:
+                        pending.cancel()
                     break
                 clip = futures[fut]
                 try:
@@ -250,8 +327,9 @@ class ClipCard(QFrame):
     play_clicked = Signal(object)
     misc_clicked = Signal(object)
     move_clicked = Signal(object)
+    selection_changed = Signal(object, bool)
 
-    def __init__(self, clip: VideoClip, is_in_misc: bool):
+    def __init__(self, clip: VideoClip, is_in_misc: bool, is_selected: bool = False):
         super().__init__()
         self.setObjectName("clipCard")
         self.clip = clip
@@ -260,6 +338,13 @@ class ClipCard(QFrame):
         root = QHBoxLayout(self)
         root.setContentsMargins(10, 8, 10, 8)
         root.setSpacing(12)
+
+        # Batch selection checkbox on the left
+        self.select_cb = QCheckBox()
+        self.select_cb.setChecked(is_selected)
+        self.select_cb.setToolTip("Select clip for batch actions")
+        self.select_cb.toggled.connect(lambda checked: self.selection_changed.emit(self.clip, checked))
+        root.addWidget(self.select_cb)
 
         # 3-frame filmstrip preview
         strip_layout = QHBoxLayout()
@@ -279,7 +364,35 @@ class ClipCard(QFrame):
         info_layout = QVBoxLayout()
         info_layout.setSpacing(3)
 
+        title_row = QHBoxLayout()
+        title_row.setSpacing(6)
+
         title_lbl = QLabel(f"<b>{clip.filename}</b>")
+        title_lbl.setToolTip(str(clip.path))
+
+        cam_badge = QLabel(clip.camera_source)
+        if clip.camera_source == "DJI":
+            cam_badge.setObjectName("badgeCameraDJI")
+        elif clip.camera_source == "iPhone":
+            cam_badge.setObjectName("badgeCameraIPhone")
+        else:
+            cam_badge.setObjectName("badgeCameraOther")
+
+        date_badge = QLabel(clip.date_source)
+        if "⚠" in clip.date_source:
+            date_badge.setObjectName("badgeDateWarn")
+            date_badge.setToolTip(
+                "No embedded camera date found; using filesystem modified time (may reflect copy date)."
+            )
+        else:
+            date_badge.setObjectName("badgeDate")
+            date_badge.setToolTip(f"Timestamp source: {clip.date_source}")
+
+        title_row.addWidget(title_lbl)
+        title_row.addWidget(cam_badge)
+        title_row.addWidget(date_badge)
+        title_row.addStretch()
+
         meta_lbl = QLabel(
             f"{clip.creation_dt.strftime('%Y-%m-%d  %I:%M:%S %p')} · "
             f"{format_duration(clip.duration)} · {format_size(clip.size_bytes)} · "
@@ -295,7 +408,7 @@ class ClipCard(QFrame):
         dims_lbl.setObjectName("mutedText")
         dims_lbl.setWordWrap(True)
 
-        info_layout.addWidget(title_lbl)
+        info_layout.addLayout(title_row)
         info_layout.addWidget(meta_lbl)
         info_layout.addWidget(dims_lbl)
         info_layout.addStretch()
@@ -344,18 +457,23 @@ class ClipCard(QFrame):
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("iPhone Lossless Video Organizer & Merger")
+        self.setWindowTitle("iPhone + DJI Lossless Video Organizer & Merger")
         self.resize(1380, 860)
 
-        self.source_dir: Optional[Path] = None
+        self.source_folders: list[Path] = []
         self.output_dir: Optional[Path] = None
         self.all_clips: list[VideoClip] = []
         self.groups: list[VideoGroup] = []
         self.current_group_id: Optional[str] = None
         self.visible_cards: dict[str, ClipCard] = {}
+        self.selected_clip_keys: set[str] = set()
+        self.has_manual_edits: bool = False
+        self._last_grouping_idx: int = 0
+        self._last_threshold: int = 5
 
         self.scan_worker: Optional[ScanWorker] = None
         self.thumb_worker: Optional[ThumbWorker] = None
+        self._retiring_thumb_workers: list[ThumbWorker] = []
         self.export_worker: Optional[ExportWorker] = None
 
         self._build_ui()
@@ -372,26 +490,72 @@ class MainWindow(QMainWindow):
     def strict_fps(self) -> bool:
         return self.strict_fps_cb.isChecked()
 
+    @property
+    def grouping_mode(self) -> str:
+        return str(self.group_mode_combo.currentData() or "smart_month")
+
     def _build_ui(self) -> None:
         central = QWidget()
         self.setCentralWidget(central)
         main_layout = QVBoxLayout(central)
         main_layout.setContentsMargins(14, 12, 14, 12)
-        main_layout.setSpacing(10)
+        main_layout.setSpacing(8)
 
-        # --- Top Toolbar ---
+        # --- Top Toolbar Row 1: Sources, Output, Export ---
         top_bar = QHBoxLayout()
         top_bar.setSpacing(10)
 
-        self.src_btn = QPushButton("1. Select Source Folder")
-        self.src_btn.clicked.connect(self.choose_source_folder)
-        self.src_label = QLabel("No source folder selected")
-        self.src_label.setObjectName("mutedText")
+        self.add_folder_btn = QPushButton("+ Add Folder")
+        self.add_folder_btn.clicked.connect(self.add_source_folder)
 
-        self.out_btn = QPushButton("2. Select Output Folder")
+        self.clear_all_btn = QPushButton("Clear All")
+        self.clear_all_btn.setEnabled(False)
+        self.clear_all_btn.clicked.connect(self.clear_all_sources)
+
+        self.src_summary_lbl = QLabel("0 folders · 0 videos")
+        self.src_summary_lbl.setObjectName("mutedText")
+        self.src_summary_lbl.setToolTip("No source folders added yet")
+
+        self.out_btn = QPushButton("Select Output Folder")
         self.out_btn.clicked.connect(self.choose_output_folder)
         self.out_label = QLabel("Output folder: (will ask before export)")
         self.out_label.setObjectName("mutedText")
+
+        self.export_btn = QPushButton("Export All Lossless")
+        self.export_btn.setObjectName("primaryBtn")
+        self.export_btn.setEnabled(False)
+        self.export_btn.clicked.connect(self.start_export)
+
+        top_bar.addWidget(self.add_folder_btn)
+        top_bar.addWidget(self.clear_all_btn)
+        top_bar.addWidget(self.src_summary_lbl, 1)
+        top_bar.addWidget(self.out_btn)
+        top_bar.addWidget(self.out_label, 1)
+        top_bar.addWidget(self.export_btn)
+        main_layout.addLayout(top_bar)
+
+        # --- Top Toolbar Row 2: Live Grouping & Lossless Options ---
+        controls_bar = QHBoxLayout()
+        controls_bar.setSpacing(10)
+
+        controls_bar.addWidget(QLabel("Grouping:"))
+        self.group_mode_combo = QComboBox()
+        for mode_key, mode_label in GROUPING_MODES:
+            self.group_mode_combo.addItem(mode_label, mode_key)
+        self.group_mode_combo.setCurrentIndex(0)
+        self.group_mode_combo.currentIndexChanged.connect(self.on_grouping_controls_changed)
+
+        controls_bar.addWidget(self.group_mode_combo)
+        controls_bar.addWidget(QLabel("Min clips/day:"))
+
+        self.threshold_spin = QSpinBox()
+        self.threshold_spin.setRange(2, 20)
+        self.threshold_spin.setValue(5)
+        self.threshold_spin.setToolTip("Days with fewer than N total clips roll up according to the grouping mode")
+        self.threshold_spin.valueChanged.connect(self.on_grouping_controls_changed)
+        controls_bar.addWidget(self.threshold_spin)
+
+        controls_bar.addStretch(1)
 
         self.skip_short_cb = QCheckBox("Hide < 3s")
         self.skip_short_cb.setToolTip("Exclude short iPhone Live Photo .MOV clips under 3 seconds")
@@ -400,8 +564,8 @@ class MainWindow(QMainWindow):
 
         self.strict_fps_cb = QCheckBox("Strict FPS Split")
         self.strict_fps_cb.setToolTip(
-            "Unchecked (recommended): merges iPhone Auto-FPS/VFR clips (30/50/60fps) together.\n"
-            "Checked: splits 30fps, 50fps, and 60fps into separate files."
+            "Unchecked: merges iPhone Auto-FPS/VFR clips (30/50/60fps) together.\n"
+            "Checked (default): splits 30fps, 50fps, and 60fps into separate files."
         )
         self.strict_fps_cb.setChecked(True)
         self.strict_fps_cb.stateChanged.connect(self.on_strict_fps_changed)
@@ -410,20 +574,10 @@ class MainWindow(QMainWindow):
         self.reset_btn.setEnabled(False)
         self.reset_btn.clicked.connect(self.confirm_reset_groups)
 
-        self.export_btn = QPushButton("Export All Lossless")
-        self.export_btn.setObjectName("primaryBtn")
-        self.export_btn.setEnabled(False)
-        self.export_btn.clicked.connect(self.start_export)
-
-        top_bar.addWidget(self.src_btn)
-        top_bar.addWidget(self.src_label, 1)
-        top_bar.addWidget(self.out_btn)
-        top_bar.addWidget(self.out_label, 1)
-        top_bar.addWidget(self.skip_short_cb)
-        top_bar.addWidget(self.strict_fps_cb)
-        top_bar.addWidget(self.reset_btn)
-        top_bar.addWidget(self.export_btn)
-        main_layout.addLayout(top_bar)
+        controls_bar.addWidget(self.skip_short_cb)
+        controls_bar.addWidget(self.strict_fps_cb)
+        controls_bar.addWidget(self.reset_btn)
+        main_layout.addLayout(controls_bar)
 
         # --- Main Splitter ---
         splitter = QSplitter(Qt.Orientation.Horizontal)
@@ -435,7 +589,7 @@ class MainWindow(QMainWindow):
         left_layout.setContentsMargins(0, 0, 6, 0)
         left_layout.setSpacing(8)
 
-        sidebar_title = QLabel("<b>Date & Event Groups</b>  (Ctrl/Shift-click to merge days)")
+        sidebar_title = QLabel("<b>Date & Event Groups</b>  (Ctrl/Shift-click to merge)")
         left_layout.addWidget(sidebar_title)
 
         self.group_list = QListWidget()
@@ -464,20 +618,55 @@ class MainWindow(QMainWindow):
         left_panel.setMinimumWidth(300)
         splitter.addWidget(left_panel)
 
-        # Right Area: Active Group Details + Landscape/Portrait Tabs
+        # Right Area: Active Group Details + Batch Bar + Landscape/Portrait Tabs
         right_panel = QWidget()
         right_layout = QVBoxLayout(right_panel)
         right_layout.setContentsMargins(6, 0, 0, 0)
         right_layout.setSpacing(8)
 
         header_row = QHBoxLayout()
-        self.group_title_lbl = QLabel("<h3>Select a folder to begin</h3>")
+        self.group_title_lbl = QLabel("<h3>Add a source folder to begin</h3>")
         self.group_include_cb = QCheckBox("Include group in export")
         self.group_include_cb.setVisible(False)
         self.group_include_cb.toggled.connect(self.on_group_include_toggled)
         header_row.addWidget(self.group_title_lbl, 1)
         header_row.addWidget(self.group_include_cb)
         right_layout.addLayout(header_row)
+
+        # Batch-action bar directly above the Landscape/Portrait tabs
+        batch_bar = QFrame()
+        batch_bar.setObjectName("batchBar")
+        batch_layout = QHBoxLayout(batch_bar)
+        batch_layout.setContentsMargins(10, 6, 10, 6)
+        batch_layout.setSpacing(8)
+
+        self.select_all_tab_btn = QPushButton("Select All in Tab")
+        self.select_all_tab_btn.setEnabled(False)
+        self.select_all_tab_btn.clicked.connect(self.select_all_in_current_tab)
+
+        self.clear_sel_btn = QPushButton("Clear Selection")
+        self.clear_sel_btn.setEnabled(False)
+        self.clear_sel_btn.clicked.connect(self.clear_clip_selection)
+
+        self.batch_move_btn = QPushButton("Move Selected to Group...")
+        self.batch_move_btn.setEnabled(False)
+        self.batch_move_btn.clicked.connect(self.move_selected_to_group)
+
+        self.batch_misc_btn = QPushButton("Send Selected to Misc")
+        self.batch_misc_btn.setObjectName("dangerBtn")
+        self.batch_misc_btn.setEnabled(False)
+        self.batch_misc_btn.clicked.connect(self.send_selected_to_misc)
+
+        self.batch_count_lbl = QLabel("0 selected")
+        self.batch_count_lbl.setObjectName("mutedText")
+
+        batch_layout.addWidget(self.select_all_tab_btn)
+        batch_layout.addWidget(self.clear_sel_btn)
+        batch_layout.addWidget(self.batch_move_btn)
+        batch_layout.addWidget(self.batch_misc_btn)
+        batch_layout.addStretch(1)
+        batch_layout.addWidget(self.batch_count_lbl)
+        right_layout.addWidget(batch_bar)
 
         self.tabs = QTabWidget()
         self.land_scroll = QScrollArea()
@@ -487,6 +676,7 @@ class MainWindow(QMainWindow):
 
         self.tabs.addTab(self.land_scroll, "Landscape (0)")
         self.tabs.addTab(self.port_scroll, "Portrait (0)")
+        self.tabs.currentChanged.connect(lambda _: self._update_batch_bar())
         right_layout.addWidget(self.tabs, 1)
 
         splitter.addWidget(right_panel)
@@ -513,13 +703,91 @@ class MainWindow(QMainWindow):
 
     # ---------------- Folder Selection & Scanning ----------------
 
-    def choose_source_folder(self) -> None:
-        chosen = QFileDialog.getExistingDirectory(self, "Select Source Folder with iPhone Videos")
+    def _set_controls_busy(self, busy: bool) -> None:
+        has_clips = bool(self.all_clips)
+        self.add_folder_btn.setEnabled(not busy)
+        self.out_btn.setEnabled(not busy)
+        self.clear_all_btn.setEnabled(not busy and (has_clips or bool(self.source_folders)))
+        self.reset_btn.setEnabled(not busy and has_clips)
+        self.group_mode_combo.setEnabled(not busy)
+        self.threshold_spin.setEnabled(not busy and self.grouping_mode != "by_day")
+        self.skip_short_cb.setEnabled(not busy)
+        self.strict_fps_cb.setEnabled(not busy)
+        if busy:
+            self.export_btn.setEnabled(False)
+        else:
+            self.export_btn.setEnabled(len(self._collect_export_jobs(self.output_dir)) > 0)
+
+    def _update_source_summary(self) -> None:
+        n_folders = len(self.source_folders)
+        n_clips = len(self.all_clips)
+        self.src_summary_lbl.setText(
+            f"{n_folders} folder{'s' if n_folders != 1 else ''} · "
+            f"{n_clips} video{'s' if n_clips != 1 else ''}"
+        )
+        if self.source_folders:
+            self.src_summary_lbl.setToolTip(
+                "Source folders:\n" + "\n".join(str(p) for p in self.source_folders)
+            )
+        else:
+            self.src_summary_lbl.setToolTip("No source folders added yet")
+        self.clear_all_btn.setEnabled(n_folders > 0 or n_clips > 0)
+
+    def _retire_thumb_worker(self) -> None:
+        if self.thumb_worker and self.thumb_worker.isRunning():
+            old = self.thumb_worker
+            old.stop()
+            try:
+                old.finished.disconnect()
+            except (RuntimeError, TypeError):
+                pass
+            old.finished.connect(
+                lambda w=old: self._retiring_thumb_workers.remove(w)
+                if w in self._retiring_thumb_workers
+                else None
+            )
+            self._retiring_thumb_workers.append(old)
+            self.thumb_worker = None
+
+    def add_source_folder(self) -> None:
+        if self.has_manual_edits:
+            reply = QMessageBox.question(
+                self,
+                "Add Source Folder",
+                "You have manual group edits. Adding another folder will regroup all loaded clips chronologically.\n\nContinue?",
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+
+        chosen = QFileDialog.getExistingDirectory(self, "Add Folder with iPhone / DJI Videos")
         if not chosen:
             return
-        self.source_dir = Path(chosen)
-        self.src_label.setText(str(self.source_dir))
-        self._start_scan()
+        self._start_scan(Path(chosen))
+
+    def clear_all_sources(self) -> None:
+        if self.has_manual_edits:
+            reply = QMessageBox.question(
+                self,
+                "Clear All",
+                "Clear all loaded folders, clips, and manual group edits?",
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+
+        self._retire_thumb_worker()
+        self.source_folders.clear()
+        self.all_clips.clear()
+        self.groups.clear()
+        self.current_group_id = None
+        self.selected_clip_keys.clear()
+        self.has_manual_edits = False
+
+        self._update_source_summary()
+        self.refresh_sidebar()
+        self.render_current_group()
+        self.update_export_summary()
+        self.reset_btn.setEnabled(False)
+        self.status_lbl.setText("Cleared all folders and clips. Original source files are untouched.")
 
     def choose_output_folder(self) -> None:
         chosen = QFileDialog.getExistingDirectory(self, "Select Output Folder for Merged MP4 Files")
@@ -529,20 +797,14 @@ class MainWindow(QMainWindow):
         self.out_label.setText(f"Output: {self.output_dir}")
         self.update_export_summary()
 
-    def _start_scan(self) -> None:
-        if not self.source_dir:
-            return
-        if self.thumb_worker and self.thumb_worker.isRunning():
-            self.thumb_worker.stop()
-            self.thumb_worker.wait(500)
-
-        self.src_btn.setEnabled(False)
-        self.export_btn.setEnabled(False)
+    def _start_scan(self, folder: Path) -> None:
+        self._set_controls_busy(True)
         self.progress_bar.setVisible(True)
         self.progress_bar.setRange(0, 0)
-        self.status_lbl.setText("Scanning videos with ffprobe...")
+        self.status_lbl.setText(f"Recursively scanning {folder.name} with ffprobe...")
 
-        self.scan_worker = ScanWorker(self.source_dir)
+        existing = {c.path for c in self.all_clips}
+        self.scan_worker = ScanWorker(folder, existing_paths=existing)
         self.scan_worker.progress.connect(self._on_scan_progress)
         self.scan_worker.finished_scan.connect(self._on_scan_finished)
         self.scan_worker.start()
@@ -552,31 +814,56 @@ class MainWindow(QMainWindow):
         self.progress_bar.setValue(current)
         self.status_lbl.setText(f"Inspecting ({current}/{total}): {filename}")
 
-    def _on_scan_finished(self, clips: list[VideoClip]) -> None:
-        self.all_clips = clips
-        self.src_btn.setEnabled(True)
+    def _on_scan_finished(self, folder: Path, new_clips: list[VideoClip]) -> None:
         self.progress_bar.setVisible(False)
 
-        if not clips:
-            self.groups = []
-            self.refresh_sidebar()
-            self.status_lbl.setText("No .MOV or .MP4 video files found in that folder.")
+        norm_existing_folders = {os.path.normcase(str(p.resolve())) for p in self.source_folders}
+        norm_new_folder = os.path.normcase(str(folder.resolve()))
+
+        if new_clips:
+            if norm_new_folder not in norm_existing_folders:
+                self.source_folders.append(folder)
+            self.all_clips.extend(new_clips)
+            self.all_clips.sort(key=lambda c: (c.creation_dt, c.filename))
+            self.rebuild_groups_from_filter()
+
+        self._update_source_summary()
+        self._set_controls_busy(False)
+
+        if not new_clips:
+            if not self.all_clips:
+                self.refresh_sidebar()
+                self.render_current_group()
+                self.status_lbl.setText("No .MOV, .MP4, or .M4V video files found in that folder.")
+            else:
+                self.status_lbl.setText(
+                    f"No new videos found in {folder.name} (duplicates or empty subfolders skipped)."
+                )
             return
 
-        self.rebuild_groups_from_filter()
-        self.reset_btn.setEnabled(True)
-        self.status_lbl.setText(
-            f"Loaded {len(clips)} videos. Generating 3-frame previews in background..."
-        )
-
-        self.thumb_worker = ThumbWorker(clips)
-        self.thumb_worker.thumb_ready.connect(self._on_thumb_ready)
-        self.thumb_worker.finished.connect(
-            lambda: self.status_lbl.setText(
-                f"Loaded {len(self.all_clips)} videos. All previews ready."
+        pending_thumbs = [c for c in self.all_clips if not c.thumbs_loaded]
+        if pending_thumbs:
+            self._retire_thumb_worker()
+            self.status_lbl.setText(
+                f"Added {len(new_clips)} video{'s' if len(new_clips) != 1 else ''} "
+                f"({len(self.all_clips)} total). Generating previews for {len(pending_thumbs)} new clips..."
             )
-        )
-        self.thumb_worker.start()
+            self.thumb_worker = ThumbWorker(pending_thumbs)
+            self.thumb_worker.thumb_ready.connect(self._on_thumb_ready)
+            self.thumb_worker.finished.connect(self._on_thumb_worker_finished)
+            self.thumb_worker.start()
+        else:
+            self.status_lbl.setText(
+                f"Loaded {len(self.all_clips)} videos across {len(self.source_folders)} folder(s)."
+            )
+
+    def _on_thumb_worker_finished(self) -> None:
+        if self.all_clips:
+            self.status_lbl.setText(
+                f"Loaded {len(self.all_clips)} videos across "
+                f"{len(self.source_folders)} folder{'s' if len(self.source_folders) != 1 else ''}. "
+                f"All previews ready."
+            )
 
     def _on_thumb_ready(self, clip_path: str, thumb_paths: list) -> None:
         card = self.visible_cards.get(clip_path)
@@ -591,12 +878,50 @@ class MainWindow(QMainWindow):
         self.render_current_group()
         self.update_export_summary()
 
+    def on_grouping_controls_changed(self) -> None:
+        new_idx = self.group_mode_combo.currentIndex()
+        new_thresh = self.threshold_spin.value()
+
+        if self.has_manual_edits and self.all_clips:
+            reply = QMessageBox.question(
+                self,
+                "Reset Manual Edits?",
+                "Changing the grouping mode or threshold will reset your manual group merges, "
+                "renames, splits, and moved clips.\n\nContinue?",
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                self.group_mode_combo.blockSignals(True)
+                self.threshold_spin.blockSignals(True)
+                self.group_mode_combo.setCurrentIndex(self._last_grouping_idx)
+                self.threshold_spin.setValue(self._last_threshold)
+                self.group_mode_combo.blockSignals(False)
+                self.threshold_spin.blockSignals(False)
+                self.threshold_spin.setEnabled(self.grouping_mode != "by_day")
+                return
+
+        self._last_grouping_idx = new_idx
+        self._last_threshold = new_thresh
+        self.threshold_spin.setEnabled(self.grouping_mode != "by_day")
+        self.rebuild_groups_from_filter()
+
     def rebuild_groups_from_filter(self) -> None:
+        self.selected_clip_keys.clear()
+        self.has_manual_edits = False
         if not self.all_clips:
+            self.groups = []
+            self.current_group_id = None
+            self.refresh_sidebar()
+            self.render_current_group()
+            self.update_export_summary()
             return
+
         min_dur = 3.0 if self.skip_short_cb.isChecked() else 0.0
         filtered = [c for c in self.all_clips if c.duration >= min_dur]
-        self.groups = build_initial_groups(filtered)
+        self.groups = build_groups(
+            filtered,
+            mode=self.grouping_mode,
+            min_clips_per_day=self.threshold_spin.value(),
+        )
         self.current_group_id = self.groups[0].group_id if self.groups else None
         self.refresh_sidebar()
         self.render_current_group()
@@ -606,7 +931,7 @@ class MainWindow(QMainWindow):
         reply = QMessageBox.question(
             self,
             "Reset Groups",
-            "Reset all merged trips and Misc items back to original day-wise groups?",
+            "Reset all manual edits and Misc items back to the active grouping mode?",
         )
         if reply == QMessageBox.StandardButton.Yes:
             self.rebuild_groups_from_filter()
@@ -626,6 +951,14 @@ class MainWindow(QMainWindow):
         return misc
 
     def refresh_sidebar(self) -> None:
+        if not self.all_clips and not self.groups:
+            self.group_list.blockSignals(True)
+            self.group_list.clear()
+            self.group_list.blockSignals(False)
+            self.current_group_id = None
+            self._update_sidebar_buttons()
+            return
+
         normal = [g for g in self.groups if not g.is_misc and g.clips]
         normal.sort(key=lambda g: min(c.creation_dt for c in g.clips))
         misc = self._get_misc_group()
@@ -682,6 +1015,8 @@ class MainWindow(QMainWindow):
         self._update_sidebar_buttons()
         sel = self._selected_groups()
         if sel:
+            if sel[0].group_id != self.current_group_id:
+                self.selected_clip_keys.clear()
             self.current_group_id = sel[0].group_id
             self.render_current_group()
 
@@ -717,6 +1052,8 @@ class MainWindow(QMainWindow):
         )
         self.groups.append(new_group)
         self.current_group_id = new_group.group_id
+        self.selected_clip_keys.clear()
+        self.has_manual_edits = True
         self.refresh_sidebar()
         self.render_current_group()
         self.update_export_summary()
@@ -735,6 +1072,7 @@ class MainWindow(QMainWindow):
         if ok and name.strip():
             grp.name = name.strip()
             grp.custom_name = True
+            self.has_manual_edits = True
             self.refresh_sidebar()
             self.render_current_group()
             self.update_export_summary()
@@ -763,11 +1101,13 @@ class MainWindow(QMainWindow):
                 first_new_id = first_new_id or ng.group_id
 
         self.current_group_id = first_new_id
+        self.selected_clip_keys.clear()
+        self.has_manual_edits = True
         self.refresh_sidebar()
         self.render_current_group()
         self.update_export_summary()
 
-    # ---------------- Main Video / Sub-Group View ----------------
+    # ---------------- Main Video / Sub-Group View & Batch Selection ----------------
 
     def on_group_include_toggled(self, checked: bool) -> None:
         grp = self._get_group(self.current_group_id)
@@ -780,11 +1120,18 @@ class MainWindow(QMainWindow):
         self.visible_cards.clear()
         grp = self._get_group(self.current_group_id)
         if not grp:
-            self.group_title_lbl.setText("<h3>No group selected</h3>")
+            self.selected_clip_keys.clear()
+            self.group_title_lbl.setText("<h3>Add a source folder to begin</h3>")
             self.group_include_cb.setVisible(False)
+            self.tabs.setTabText(0, "Landscape (0)")
+            self.tabs.setTabText(1, "Portrait (0)")
             self.land_scroll.setWidget(QWidget())
             self.port_scroll.setWidget(QWidget())
+            self._update_batch_bar()
             return
+
+        valid_keys = {str(c.path) for c in grp.clips}
+        self.selected_clip_keys.intersection_update(valid_keys)
 
         l_sgs = grp.get_subgroups("Landscape", self.strict_fps)
         p_sgs = grp.get_subgroups("Portrait", self.strict_fps)
@@ -804,6 +1151,7 @@ class MainWindow(QMainWindow):
 
         self.land_scroll.setWidget(self._build_orientation_widget(grp, "Landscape", l_sgs))
         self.port_scroll.setWidget(self._build_orientation_widget(grp, "Portrait", p_sgs))
+        self._update_batch_bar()
 
     def _build_orientation_widget(
         self,
@@ -870,11 +1218,17 @@ class MainWindow(QMainWindow):
             sg_layout.addLayout(hdr_sub)
 
             for clip in sg.clips:
-                card = ClipCard(clip, is_in_misc=grp.is_misc)
+                clip_key = str(clip.path)
+                card = ClipCard(
+                    clip,
+                    is_in_misc=grp.is_misc,
+                    is_selected=(clip_key in self.selected_clip_keys),
+                )
                 card.play_clicked.connect(self.play_clip)
                 card.misc_clicked.connect(lambda c, g=grp: self.toggle_misc_clip(c, g))
                 card.move_clicked.connect(lambda c, g=grp: self.move_clip_dialog(c, g))
-                self.visible_cards[str(clip.path)] = card
+                card.selection_changed.connect(self._on_clip_selection_changed)
+                self.visible_cards[clip_key] = card
                 sg_layout.addWidget(card)
 
             layout.addWidget(frame)
@@ -890,57 +1244,84 @@ class MainWindow(QMainWindow):
             grp.excluded_subgroups.add(key)
         self.update_export_summary()
 
-    # ---------------- Per-Clip Actions ----------------
+    def _on_clip_selection_changed(self, clip: VideoClip, checked: bool) -> None:
+        key = str(clip.path)
+        if checked:
+            self.selected_clip_keys.add(key)
+        else:
+            self.selected_clip_keys.discard(key)
+        self._update_batch_bar()
+
+    def _update_batch_bar(self) -> None:
+        grp = self._get_group(self.current_group_id)
+        if not grp:
+            self.select_all_tab_btn.setEnabled(False)
+            self.clear_sel_btn.setEnabled(False)
+            self.batch_move_btn.setEnabled(False)
+            self.batch_misc_btn.setEnabled(False)
+            self.batch_count_lbl.setText("0 selected")
+            return
+
+        orientation = "Landscape" if self.tabs.currentIndex() == 0 else "Portrait"
+        tab_has_clips = any(c.orientation == orientation for c in grp.clips)
+        n_sel = len(self.selected_clip_keys)
+
+        self.select_all_tab_btn.setEnabled(tab_has_clips)
+        self.clear_sel_btn.setEnabled(n_sel > 0)
+        self.batch_move_btn.setEnabled(n_sel > 0)
+        self.batch_misc_btn.setEnabled(n_sel > 0 and not grp.is_misc)
+        self.batch_count_lbl.setText(f"{n_sel} selected")
+
+    def select_all_in_current_tab(self) -> None:
+        grp = self._get_group(self.current_group_id)
+        if not grp:
+            return
+        orientation = "Landscape" if self.tabs.currentIndex() == 0 else "Portrait"
+        for clip in grp.clips:
+            if clip.orientation == orientation:
+                key = str(clip.path)
+                self.selected_clip_keys.add(key)
+                card = self.visible_cards.get(key)
+                if card is not None:
+                    card.select_cb.blockSignals(True)
+                    card.select_cb.setChecked(True)
+                    card.select_cb.blockSignals(False)
+        self._update_batch_bar()
+
+    def clear_clip_selection(self) -> None:
+        self.selected_clip_keys.clear()
+        for card in self.visible_cards.values():
+            card.select_cb.blockSignals(True)
+            card.select_cb.setChecked(False)
+            card.select_cb.blockSignals(False)
+        self._update_batch_bar()
+
+    # ---------------- Per-Clip & Batch Move Actions ----------------
 
     def play_clip(self, clip: VideoClip) -> None:
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(clip.path.resolve())))
 
-    def toggle_misc_clip(self, clip: VideoClip, current_group: VideoGroup) -> None:
-        if clip in current_group.clips:
-            current_group.clips.remove(clip)
-
-        if current_group.is_misc:
-            target = next(
-                (g for g in self.groups if not g.is_misc and g.name == clip.original_day),
-                None,
-            )
-            if target is None:
-                target = VideoGroup(
-                    group_id=f"day_{clip.original_day}_{uuid.uuid4().hex[:4]}",
-                    name=clip.original_day,
-                    clips=[],
-                )
-                self.groups.append(target)
-            target.clips.append(clip)
-            target.clips.sort(key=lambda c: (c.creation_dt, c.filename))
-        else:
-            misc = self._get_misc_group()
-            misc.clips.append(clip)
-            misc.clips.sort(key=lambda c: (c.creation_dt, c.filename))
-
-        self.refresh_sidebar()
-        self.render_current_group()
-        self.update_export_summary()
-
-    def move_clip_dialog(self, clip: VideoClip, current_group: VideoGroup) -> None:
+    def _choose_destination_group(
+        self, current_group: VideoGroup, prompt_text: str
+    ) -> Optional[VideoGroup]:
         targets = [g for g in self.groups if g.group_id != current_group.group_id]
         labels = [g.display_name for g in targets] + ["+ Create New Group..."]
 
         choice, ok = QInputDialog.getItem(
             self,
-            "Move Video to Group",
-            f"Move {clip.filename} to:",
+            "Move Videos to Group",
+            prompt_text,
             labels,
             0,
             False,
         )
         if not ok:
-            return
+            return None
 
         if choice == "+ Create New Group...":
             new_name, ok2 = QInputDialog.getText(self, "New Group", "Enter group name:")
             if not ok2 or not new_name.strip():
-                return
+                return None
             dest = VideoGroup(
                 group_id=f"custom_{uuid.uuid4().hex[:8]}",
                 name=new_name.strip(),
@@ -948,17 +1329,85 @@ class MainWindow(QMainWindow):
                 clips=[],
             )
             self.groups.append(dest)
-        else:
-            dest = targets[labels.index(choice)]
+            return dest
 
-        if clip in current_group.clips:
-            current_group.clips.remove(clip)
-        dest.clips.append(clip)
-        dest.clips.sort(key=lambda c: (c.creation_dt, c.filename))
+        return targets[labels.index(choice)]
 
+    def _move_clips(
+        self,
+        clips_to_move: list[VideoClip],
+        source_group: VideoGroup,
+        dest_group: VideoGroup,
+    ) -> None:
+        if not clips_to_move or source_group.group_id == dest_group.group_id:
+            return
+        move_keys = {str(c.path) for c in clips_to_move}
+        source_group.clips = [c for c in source_group.clips if str(c.path) not in move_keys]
+        existing_dest_keys = {str(c.path) for c in dest_group.clips}
+        for clip in clips_to_move:
+            if str(clip.path) not in existing_dest_keys:
+                dest_group.clips.append(clip)
+                existing_dest_keys.add(str(clip.path))
+        dest_group.clips.sort(key=lambda c: (c.creation_dt, c.filename))
+
+        self.selected_clip_keys.clear()
+        self.has_manual_edits = True
         self.refresh_sidebar()
         self.render_current_group()
         self.update_export_summary()
+
+    def toggle_misc_clip(self, clip: VideoClip, current_group: VideoGroup) -> None:
+        if current_group.is_misc:
+            ym = clip.original_day[:7]
+            target = next(
+                (g for g in self.groups if not g.is_misc and g.name == clip.original_day),
+                None,
+            )
+            if target is None:
+                target = next(
+                    (g for g in self.groups if not g.is_misc and g.group_id == f"month_misc_{ym}"),
+                    None,
+                )
+            if target is None:
+                target = VideoGroup(
+                    group_id=f"day_{clip.original_day}_{uuid.uuid4().hex[:4]}",
+                    name=clip.original_day,
+                    clips=[],
+                )
+                self.groups.append(target)
+            self._move_clips([clip], current_group, target)
+        else:
+            misc = self._get_misc_group()
+            self._move_clips([clip], current_group, misc)
+
+    def move_clip_dialog(self, clip: VideoClip, current_group: VideoGroup) -> None:
+        dest = self._choose_destination_group(current_group, f"Move {clip.filename} to:")
+        if dest is not None:
+            self._move_clips([clip], current_group, dest)
+
+    def move_selected_to_group(self) -> None:
+        grp = self._get_group(self.current_group_id)
+        if not grp:
+            return
+        selected = [c for c in grp.clips if str(c.path) in self.selected_clip_keys]
+        if not selected:
+            return
+        dest = self._choose_destination_group(
+            grp,
+            f"Move {len(selected)} selected clip{'s' if len(selected) != 1 else ''} to:",
+        )
+        if dest is not None:
+            self._move_clips(selected, grp, dest)
+
+    def send_selected_to_misc(self) -> None:
+        grp = self._get_group(self.current_group_id)
+        if not grp or grp.is_misc:
+            return
+        selected = [c for c in grp.clips if str(c.path) in self.selected_clip_keys]
+        if not selected:
+            return
+        misc = self._get_misc_group()
+        self._move_clips(selected, grp, misc)
 
     # ---------------- Export Planning & Execution ----------------
 
@@ -1012,11 +1461,11 @@ class MainWindow(QMainWindow):
             if not self.output_dir:
                 return
 
-        if self.source_dir and self.output_dir.resolve() == self.source_dir.resolve():
+        if any(self.output_dir.resolve() == f.resolve() for f in self.source_folders):
             reply = QMessageBox.warning(
                 self,
                 "Same Folder Selected",
-                "Output folder is the same as your Source folder. "
+                "Output folder is the same as one of your Source folders. "
                 "Originals will not be modified, but choosing a separate output folder is cleaner.\n\nContinue anyway?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             )
@@ -1038,9 +1487,7 @@ class MainWindow(QMainWindow):
             )
             return
 
-        self.export_btn.setEnabled(False)
-        self.src_btn.setEnabled(False)
-        self.out_btn.setEnabled(False)
+        self._set_controls_busy(True)
         self.progress_bar.setVisible(True)
         self.progress_bar.setRange(0, len(jobs))
         self.progress_bar.setValue(0)
@@ -1057,14 +1504,19 @@ class MainWindow(QMainWindow):
     def _on_export_finished(self, results: list[ExportResult]) -> None:
         self.progress_bar.setValue(self.progress_bar.maximum())
         self.progress_bar.setVisible(False)
-        self.export_btn.setEnabled(True)
-        self.src_btn.setEnabled(True)
-        self.out_btn.setEnabled(True)
+        self._set_controls_busy(False)
 
         ok_count = sum(1 for r in results if r.success)
         self.status_lbl.setText(f"Export complete: {ok_count}/{len(results)} files succeeded.")
         self.update_export_summary()
         self._show_export_report(results)
+
+    def closeEvent(self, event) -> None:
+        self._retire_thumb_worker()
+        for worker in list(self._retiring_thumb_workers):
+            if worker.isRunning():
+                worker.wait(1500)
+        super().closeEvent(event)
 
     def _show_export_report(self, results: list[ExportResult]) -> None:
         dlg = QDialog(self)

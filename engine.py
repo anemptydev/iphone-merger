@@ -8,14 +8,43 @@ import shutil
 import subprocess
 import tempfile
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable, Iterable, Optional
 
 VIDEO_EXTENSIONS = {".mov", ".mp4", ".m4v"}
 NO_WINDOW = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 THUMB_CACHE_DIR = Path(tempfile.gettempdir()) / "iphone_lossless_merger_thumbs_v2"
 THUMB_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+
+MONTH_NAMES = (
+    "",
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+)
+
+GROUPING_MODES: list[tuple[str, str]] = [
+    ("smart_month", "Smart Month (< N/day)"),
+    ("by_day", "By Day"),
+    ("smart_week", "Smart Week (< N/day)"),
+    ("quiet_stretch", "Quiet Stretch (< N/day)"),
+]
+
+_DJI_FILENAME_RE = re.compile(
+    r"(?i)(?:^|[^A-Za-z0-9])DJI_(\d{4})(\d{2})(\d{2})_?(\d{2})(\d{2})(\d{2})(?!\d)"
+)
+_SRT_DT_RE = re.compile(r"(\d{4})-(\d{2})-(\d{2})\s+(\d{2}):(\d{2}):(\d{2})")
+_DJI_TAG_KEYS = {"encoder", "make", "com.apple.quicktime.make", "handler_name"}
 
 
 def check_ffmpeg_tools() -> tuple[bool, str]:
@@ -131,6 +160,8 @@ class VideoClip:
     avg_fps: float
     spec: SpecKey
     original_day: str      # "YYYY-MM-DD"
+    camera_source: str = "Other"
+    date_source: str = "Metadata"
     thumb_paths: list[Optional[Path]] = field(default_factory=lambda: [None, None, None])
     thumbs_loaded: bool = False
 
@@ -284,26 +315,126 @@ def _extract_rotation(stream: dict) -> int:
     return 0
 
 
-def _parse_creation_datetime(fmt: dict, path: Path) -> datetime:
-    tags = {k.lower(): v for k, v in fmt.get("tags", {}).items()}
+def _normalize_path_key(path: Path) -> str:
+    """Normalizes a path (resolved & case-normalized) for reliable deduplication."""
+    try:
+        resolved = path.resolve()
+    except OSError:
+        resolved = Path(os.path.abspath(str(path)))
+    return os.path.normcase(str(resolved))
 
-    apple_date = tags.get("com.apple.quicktime.creationdate")
+
+def _collect_tags(fmt: dict, streams: list[dict]) -> tuple[dict[str, str], list[tuple[str, str]]]:
+    """Collects lowercased metadata tags from streams and format (format takes precedence)."""
+    pairs: list[tuple[str, str]] = []
+    merged: dict[str, str] = {}
+    for s in streams:
+        for k, v in (s.get("tags") or {}).items():
+            kl, vl = str(k).lower(), str(v)
+            pairs.append((kl, vl))
+            merged[kl] = vl
+    for k, v in (fmt.get("tags") or {}).items():
+        kl, vl = str(k).lower(), str(v)
+        pairs.append((kl, vl))
+        merged[kl] = vl
+    return merged, pairs
+
+
+def _detect_camera_source(path: Path, tag_pairs: list[tuple[str, str]]) -> str:
+    """Identifies whether a clip originated from DJI, iPhone, or Other."""
+    if path.name.lower().startswith("dji"):
+        return "DJI"
+    for k, v in tag_pairs:
+        if k in _DJI_TAG_KEYS and "dji" in v.lower():
+            return "DJI"
+    for k, v in tag_pairs:
+        vl = v.lower()
+        if k == "com.apple.quicktime.creationdate" or "apple" in k or "apple" in vl or "iphone" in k or "iphone" in vl:
+            return "iPhone"
+    return "Other"
+
+
+def _parse_dji_filename_datetime(stem: str) -> Optional[datetime]:
+    """Extracts a validated calendar timestamp from DJI filename conventions."""
+    match = _DJI_FILENAME_RE.search(stem)
+    if not match:
+        return None
+    year, month, day, hour, minute, second = (int(part) for part in match.groups())
+    if not (2000 <= year <= 2100):
+        return None
+    try:
+        return datetime(year, month, day, hour, minute, second)
+    except ValueError:
+        return None
+
+
+def _parse_dji_srt_datetime(path: Path) -> Optional[datetime]:
+    """Parses the first valid YYYY-MM-DD HH:MM:SS timestamp from a matching .SRT sidecar."""
+    seen: set[str] = set()
+    for ext in (".SRT", ".srt"):
+        srt_path = path.with_suffix(ext)
+        key = _normalize_path_key(srt_path)
+        if key in seen:
+            continue
+        seen.add(key)
+        if not srt_path.is_file():
+            continue
+        try:
+            with srt_path.open("r", encoding="utf-8", errors="replace") as fh:
+                chunk = fh.read(65536)
+        except OSError:
+            continue
+        for match in _SRT_DT_RE.finditer(chunk):
+            year, month, day, hour, minute, second = (int(part) for part in match.groups())
+            if not (2000 <= year <= 2100):
+                continue
+            try:
+                return datetime(year, month, day, hour, minute, second)
+            except ValueError:
+                continue
+    return None
+
+
+def _parse_creation_datetime(
+    merged_tags: dict[str, str],
+    path: Path,
+    camera_source: str,
+) -> tuple[datetime, str]:
+    """Deterministic timestamp extraction waterfall returning (local_naive_dt, date_source)."""
+    # 1. Apple QuickTime Local Date
+    apple_date = merged_tags.get("com.apple.quicktime.creationdate")
     if apple_date:
         try:
-            dt = datetime.fromisoformat(apple_date.replace("Z", "+00:00"))
-            return dt.replace(tzinfo=None)
+            dt = datetime.fromisoformat(apple_date.strip().replace("Z", "+00:00"))
+            return dt.replace(tzinfo=None), "QuickTime"
         except ValueError:
             pass
 
-    utc_date = tags.get("creation_time")
+    # 2. DJI Filename Timestamp
+    dji_fn_dt = _parse_dji_filename_datetime(path.stem)
+    if dji_fn_dt is not None:
+        return dji_fn_dt, "DJI Filename"
+
+    # 3. DJI .SRT Sidecar Fallback
+    if camera_source == "DJI":
+        srt_dt = _parse_dji_srt_datetime(path)
+        if srt_dt is not None:
+            return srt_dt, "DJI SRT"
+
+    # 4. Container creation_time
+    utc_date = merged_tags.get("creation_time")
     if utc_date:
         try:
-            dt = datetime.fromisoformat(utc_date.replace("Z", "+00:00"))
-            return dt.astimezone().replace(tzinfo=None)
+            dt = datetime.fromisoformat(utc_date.strip().replace("Z", "+00:00"))
+            if dt.year >= 1990:
+                if camera_source == "DJI":
+                    return dt.replace(tzinfo=None), "DJI Meta"
+                return dt.astimezone().replace(tzinfo=None), "Metadata"
         except ValueError:
             pass
 
-    return datetime.fromtimestamp(path.stat().st_mtime)
+    # 5. Filesystem Fallback
+    return datetime.fromtimestamp(path.stat().st_mtime), "File mtime ⚠"
 
 
 def probe_video(path: Path) -> Optional[VideoClip]:
@@ -379,7 +510,9 @@ def probe_video(path: Path) -> Optional[VideoClip]:
         a_sample_rate=int(a_stream.get("sample_rate", 0)) if a_stream else 0,
     )
 
-    creation_dt = _parse_creation_datetime(fmt, path)
+    merged_tags, tag_pairs = _collect_tags(fmt, streams)
+    camera_source = _detect_camera_source(path, tag_pairs)
+    creation_dt, date_source = _parse_creation_datetime(merged_tags, path, camera_source)
     return VideoClip(
         path=path,
         filename=path.name,
@@ -392,17 +525,34 @@ def probe_video(path: Path) -> Optional[VideoClip]:
         avg_fps=avg_fps,
         spec=spec,
         original_day=creation_dt.strftime("%Y-%m-%d"),
+        camera_source=camera_source,
+        date_source=date_source,
     )
 
 
 def scan_folder(
     folder: Path,
     progress_cb: Optional[Callable[[int, int, str], None]] = None,
+    existing_paths: Optional[Iterable[Path | str]] = None,
 ) -> list[VideoClip]:
-    files = sorted(
-        p for p in folder.iterdir()
-        if p.is_file() and p.suffix.lower() in VIDEO_EXTENSIONS
-    )
+    """Recursively scans folder for video files, skipping macOS ._ junk and duplicates."""
+    seen: set[str] = {_normalize_path_key(Path(p)) for p in (existing_paths or ())}
+    files: list[Path] = []
+    for p in folder.rglob("*"):
+        if not p.is_file():
+            continue
+        if p.name.startswith("._"):
+            continue
+        if p.suffix.lower() not in VIDEO_EXTENSIONS:
+            continue
+        key = _normalize_path_key(p)
+        if key in seen:
+            continue
+        seen.add(key)
+        files.append(p)
+
+    files.sort(key=lambda p: str(p).lower())
+
     clips: list[VideoClip] = []
     total = len(files)
     for idx, fpath in enumerate(files, start=1):
@@ -415,17 +565,146 @@ def scan_folder(
     return clips
 
 
-def build_initial_groups(clips: list[VideoClip]) -> list[VideoGroup]:
+def _normalize_grouping_mode(mode: str) -> str:
+    m = mode.strip().lower()
+    if m in ("smart_month", "smart month", "smart month (< n/day)"):
+        return "smart_month"
+    if m in ("by_day", "by day"):
+        return "by_day"
+    if m in ("smart_week", "smart week", "smart week (< n/day)"):
+        return "smart_week"
+    if m in ("quiet_stretch", "quiet stretch", "quiet stretch (< n/day)"):
+        return "quiet_stretch"
+    return "smart_month"
+
+
+def build_groups(
+    clips: list[VideoClip],
+    mode: str = "smart_month",
+    min_clips_per_day: int = 5,
+) -> list[VideoGroup]:
+    """Groups clips chronologically according to the selected grouping mode and threshold."""
+    norm_mode = _normalize_grouping_mode(mode)
+    threshold = max(2, int(min_clips_per_day))
+
     by_day: dict[str, list[VideoClip]] = {}
     for clip in clips:
         by_day.setdefault(clip.original_day, []).append(clip)
+    for items in by_day.values():
+        items.sort(key=lambda c: (c.creation_dt, c.filename))
 
+    sorted_days = sorted(by_day.keys())
     groups: list[VideoGroup] = []
-    for day in sorted(by_day.keys()):
-        groups.append(VideoGroup(group_id=f"day_{day}", name=day, clips=by_day[day]))
 
+    if norm_mode == "by_day":
+        for day in sorted_days:
+            groups.append(VideoGroup(group_id=f"day_{day}", name=day, clips=list(by_day[day])))
+
+    elif norm_mode == "smart_month":
+        monthly_misc: dict[str, list[VideoClip]] = {}
+        for day in sorted_days:
+            day_clips = by_day[day]
+            if len(day_clips) >= threshold:
+                groups.append(VideoGroup(group_id=f"day_{day}", name=day, clips=list(day_clips)))
+            else:
+                ym = day[:7]
+                monthly_misc.setdefault(ym, []).extend(day_clips)
+
+        for ym, m_clips in sorted(monthly_misc.items()):
+            m_clips.sort(key=lambda c: (c.creation_dt, c.filename))
+            year_s, month_s = ym.split("-", 1)
+            month_name = MONTH_NAMES[int(month_s)]
+            groups.append(
+                VideoGroup(
+                    group_id=f"month_misc_{ym}",
+                    name=f"{month_name}_{year_s}_Misc",
+                    clips=m_clips,
+                )
+            )
+
+    elif norm_mode == "smart_week":
+        weekly_misc: dict[tuple[int, int], list[VideoClip]] = {}
+        for day in sorted_days:
+            day_clips = by_day[day]
+            if len(day_clips) >= threshold:
+                groups.append(VideoGroup(group_id=f"day_{day}", name=day, clips=list(day_clips)))
+            else:
+                iso_year, iso_week, _ = date.fromisoformat(day).isocalendar()
+                weekly_misc.setdefault((iso_year, iso_week), []).extend(day_clips)
+
+        for (iso_year, iso_week), w_clips in sorted(weekly_misc.items()):
+            w_clips.sort(key=lambda c: (c.creation_dt, c.filename))
+            dates = sorted({c.original_day for c in w_clips})
+            w_name = f"Week_{dates[0]}" if dates[0] == dates[-1] else f"Week_{dates[0]}_to_{dates[-1]}"
+            groups.append(
+                VideoGroup(
+                    group_id=f"week_{iso_year}_w{iso_week:02d}",
+                    name=w_name,
+                    clips=w_clips,
+                )
+            )
+
+    elif norm_mode == "quiet_stretch":
+        stretch_days: list[str] = []
+        stretch_clips: list[VideoClip] = []
+        stretch_start: Optional[date] = None
+
+        def flush_stretch() -> None:
+            nonlocal stretch_days, stretch_clips, stretch_start
+            if not stretch_clips:
+                return
+            stretch_clips.sort(key=lambda c: (c.creation_dt, c.filename))
+            first_d = stretch_days[0]
+            last_d = stretch_days[-1]
+            s_name = first_d if first_d == last_d else f"{first_d}_to_{last_d}"
+            groups.append(
+                VideoGroup(
+                    group_id=f"stretch_{first_d}_{last_d}",
+                    name=s_name,
+                    clips=list(stretch_clips),
+                )
+            )
+            stretch_days = []
+            stretch_clips = []
+            stretch_start = None
+
+        for day in sorted_days:
+            day_clips = by_day[day]
+            if len(day_clips) >= threshold:
+                flush_stretch()
+                groups.append(VideoGroup(group_id=f"day_{day}", name=day, clips=list(day_clips)))
+            else:
+                d_obj = date.fromisoformat(day)
+                if stretch_start is not None:
+                    same_month = (d_obj.year, d_obj.month) == (stretch_start.year, stretch_start.month)
+                    within_span = (d_obj - stretch_start).days <= 14
+                    if not same_month or not within_span:
+                        flush_stretch()
+                if stretch_start is None:
+                    stretch_start = d_obj
+                stretch_days.append(day)
+                stretch_clips.extend(day_clips)
+        flush_stretch()
+
+    groups.sort(key=lambda g: min(c.creation_dt for c in g.clips))
     groups.append(VideoGroup(group_id="misc", name="Misc", is_misc=True, clips=[]))
     return groups
+
+
+def build_initial_groups(
+    clips: list[VideoClip],
+    mode: str = "smart_month",
+    min_clips_per_day: int = 5,
+) -> list[VideoGroup]:
+    return build_groups(clips, mode=mode, min_clips_per_day=min_clips_per_day)
+
+
+def _run_thumb_ffmpeg(cmd: list[str], out_png: Path, timeout: int = 15) -> bool:
+    try:
+        res = subprocess.run(cmd, capture_output=True, timeout=timeout, creationflags=NO_WINDOW)
+        return res.returncode == 0 and out_png.exists() and out_png.stat().st_size > 0
+    except Exception:
+        return False
 
 
 def generate_clip_thumbnails(clip: VideoClip) -> list[Optional[Path]]:
@@ -434,6 +713,7 @@ def generate_clip_thumbnails(clip: VideoClip) -> list[Optional[Path]]:
     sig_raw = f"v2|{clip.path.resolve()}|{stat.st_size}|{stat.st_mtime_ns}".encode("utf-8")
     sig = hashlib.sha1(sig_raw).hexdigest()[:16]
 
+    vf_filter = "scale=240:180:force_original_aspect_ratio=decrease,format=rgb24"
     fractions = (0.15, 0.50, 0.85)
     results: list[Optional[Path]] = []
     for idx, frac in enumerate(fractions):
@@ -443,22 +723,44 @@ def generate_clip_thumbnails(clip: VideoClip) -> list[Optional[Path]]:
             continue
 
         seek_sec = max(0.0, clip.duration * frac) if clip.duration > 0.6 else 0.0
-        cmd = [
+        fast_cmd = [
             "ffmpeg", "-y", "-v", "error",
             "-ss", f"{seek_sec:.3f}",
             "-i", str(clip.path),
             "-map", "0:v:0",
             "-frames:v", "1",
-            "-vf", "scale=240:180:force_original_aspect_ratio=decrease,format=rgb24",
+            "-vf", vf_filter,
             str(out_png),
         ]
-        try:
-            res = subprocess.run(cmd, capture_output=True, timeout=20, creationflags=NO_WINDOW)
-            results.append(out_png if res.returncode == 0 and out_png.exists() and out_png.stat().st_size > 0 else None)
-        except Exception:
-            results.append(None)
+        ok = _run_thumb_ffmpeg(fast_cmd, out_png)
+        if not ok and seek_sec > 0.0:
+            # Fallback 1: accurate decode seek without fast input -ss
+            accurate_cmd = [
+                "ffmpeg", "-y", "-v", "error",
+                "-i", str(clip.path),
+                "-ss", f"{seek_sec:.3f}",
+                "-map", "0:v:0",
+                "-frames:v", "1",
+                "-vf", vf_filter,
+                str(out_png),
+            ]
+            ok = _run_thumb_ffmpeg(accurate_cmd, out_png)
+        if not ok:
+            # Fallback 2: decode first available video frame with no -ss seeking
+            no_seek_cmd = [
+                "ffmpeg", "-y", "-v", "error",
+                "-i", str(clip.path),
+                "-map", "0:v:0",
+                "-frames:v", "1",
+                "-vf", vf_filter,
+                str(out_png),
+            ]
+            ok = _run_thumb_ffmpeg(no_seek_cmd, out_png)
+
+        results.append(out_png if ok else None)
 
     clip.thumb_paths = results
+    clip.thumbs_loaded = True
     return results
 
 def build_output_filename(
