@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import shutil
 import sys
 import uuid
@@ -27,7 +28,6 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QScrollArea,
-    QSizePolicy,
     QSplitter,
     QTabWidget,
     QTextEdit,
@@ -224,7 +224,8 @@ class ThumbWorker(QThread):
                     paths = fut.result()
                     self.thumb_ready.emit(str(clip.path), paths)
                 except Exception:
-                    pass
+                    clip.thumbs_loaded = True
+                    self.thumb_ready.emit(str(clip.path), [None, None, None])
 
 
 class ExportWorker(QThread):
@@ -263,16 +264,16 @@ class ClipCard(QFrame):
         # 3-frame filmstrip preview
         strip_layout = QHBoxLayout()
         strip_layout.setSpacing(6)
-        for idx in range(3):
+        for _ in range(3):
             lbl = QLabel("Loading...")
             lbl.setObjectName("thumbBox")
-            lbl.setFixedSize(128, 76)
+            lbl.setFixedSize(120, 76)
             lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
             self.thumb_labels.append(lbl)
             strip_layout.addWidget(lbl)
         root.addLayout(strip_layout)
 
-        self.update_thumbnails(clip.thumb_paths)
+        self.update_thumbnails(clip.thumb_paths, clip.thumbs_loaded)
 
         # Metadata block
         info_layout = QVBoxLayout()
@@ -280,15 +281,19 @@ class ClipCard(QFrame):
 
         title_lbl = QLabel(f"<b>{clip.filename}</b>")
         meta_lbl = QLabel(
-            f"{clip.creation_dt.strftime('%Y-%m-%d  %I:%M:%S %p')}   ·   "
-            f"{format_duration(clip.duration)}   ·   {format_size(clip.size_bytes)}"
+            f"{clip.creation_dt.strftime('%Y-%m-%d  %I:%M:%S %p')} · "
+            f"{format_duration(clip.duration)} · {format_size(clip.size_bytes)} · "
+            f"{clip.avg_fps:.1f}fps"
         )
         meta_lbl.setObjectName("mutedText")
+        meta_lbl.setWordWrap(True)
+
         dims_lbl = QLabel(
-            f"Display: {clip.display_w}×{clip.display_h} ({clip.orientation})  ·  "
-            f"Raw: {clip.spec.coded_w}×{clip.spec.coded_h}  ·  Rotation: {clip.spec.rotation}°"
+            f"{clip.display_w}×{clip.display_h} ({clip.orientation}) · "
+            f"Raw {clip.spec.coded_w}×{clip.spec.coded_h} · {clip.spec.rotation_label}"
         )
         dims_lbl.setObjectName("mutedText")
+        dims_lbl.setWordWrap(True)
 
         info_layout.addWidget(title_lbl)
         info_layout.addWidget(meta_lbl)
@@ -301,17 +306,17 @@ class ClipCard(QFrame):
         btn_layout.setSpacing(5)
 
         play_btn = QPushButton("▶ Play")
-        play_btn.setFixedWidth(108)
+        play_btn.setFixedWidth(104)
         play_btn.clicked.connect(lambda: self.play_clicked.emit(self.clip))
 
-        misc_btn = QPushButton("↩ Restore Day" if is_in_misc else "→ Misc")
-        misc_btn.setFixedWidth(108)
+        misc_btn = QPushButton("↩ Restore" if is_in_misc else "→ Misc")
+        misc_btn.setFixedWidth(104)
         if not is_in_misc:
             misc_btn.setObjectName("dangerBtn")
         misc_btn.clicked.connect(lambda: self.misc_clicked.emit(self.clip))
 
         move_btn = QPushButton("Move to...")
-        move_btn.setFixedWidth(108)
+        move_btn.setFixedWidth(104)
         move_btn.clicked.connect(lambda: self.move_clicked.emit(self.clip))
 
         btn_layout.addWidget(play_btn)
@@ -319,26 +324,28 @@ class ClipCard(QFrame):
         btn_layout.addWidget(move_btn)
         root.addLayout(btn_layout)
 
-    def update_thumbnails(self, thumb_paths: list[Optional[Path]]) -> None:
+    def update_thumbnails(self, thumb_paths: list[Optional[Path]], loaded: bool = True) -> None:
         for lbl, tpath in zip(self.thumb_labels, thumb_paths):
             if tpath and tpath.exists():
                 pix = QPixmap(str(tpath))
                 if not pix.isNull():
                     scaled = pix.scaled(
-                        124,
+                        116,
                         72,
                         Qt.AspectRatioMode.KeepAspectRatio,
                         Qt.TransformationMode.SmoothTransformation,
                     )
                     lbl.setPixmap(scaled)
                     lbl.setText("")
+                    continue
+            lbl.setText("No preview" if loaded else "Loading...")
 
 
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle("iPhone Lossless Video Organizer & Merger")
-        self.resize(1340, 840)
+        self.resize(1380, 860)
 
         self.source_dir: Optional[Path] = None
         self.output_dir: Optional[Path] = None
@@ -361,6 +368,10 @@ class MainWindow(QMainWindow):
                 f"{msg}\n\nInstall FFmpeg (e.g. 'winget install Gyan.FFmpeg') and restart the app.",
             )
 
+    @property
+    def strict_fps(self) -> bool:
+        return self.strict_fps_cb.isChecked()
+
     def _build_ui(self) -> None:
         central = QWidget()
         self.setCentralWidget(central)
@@ -382,9 +393,18 @@ class MainWindow(QMainWindow):
         self.out_label = QLabel("Output folder: (will ask before export)")
         self.out_label.setObjectName("mutedText")
 
-        self.skip_short_cb = QCheckBox("Hide < 3s (Live Photos)")
+        self.skip_short_cb = QCheckBox("Hide < 3s")
+        self.skip_short_cb.setToolTip("Exclude short iPhone Live Photo .MOV clips under 3 seconds")
         self.skip_short_cb.setChecked(True)
         self.skip_short_cb.stateChanged.connect(self.rebuild_groups_from_filter)
+
+        self.strict_fps_cb = QCheckBox("Strict FPS Split")
+        self.strict_fps_cb.setToolTip(
+            "Unchecked (recommended): merges iPhone Auto-FPS/VFR clips (30/50/60fps) together.\n"
+            "Checked: splits 30fps, 50fps, and 60fps into separate files."
+        )
+        self.strict_fps_cb.setChecked(True)
+        self.strict_fps_cb.stateChanged.connect(self.on_strict_fps_changed)
 
         self.reset_btn = QPushButton("Reset Groups")
         self.reset_btn.setEnabled(False)
@@ -400,6 +420,7 @@ class MainWindow(QMainWindow):
         top_bar.addWidget(self.out_btn)
         top_bar.addWidget(self.out_label, 1)
         top_bar.addWidget(self.skip_short_cb)
+        top_bar.addWidget(self.strict_fps_cb)
         top_bar.addWidget(self.reset_btn)
         top_bar.addWidget(self.export_btn)
         main_layout.addLayout(top_bar)
@@ -440,7 +461,7 @@ class MainWindow(QMainWindow):
         self.split_day_btn.clicked.connect(self.split_group_by_day)
         left_layout.addWidget(self.split_day_btn)
 
-        left_panel.setMinimumWidth(310)
+        left_panel.setMinimumWidth(300)
         splitter.addWidget(left_panel)
 
         # Right Area: Active Group Details + Landscape/Portrait Tabs
@@ -469,7 +490,7 @@ class MainWindow(QMainWindow):
         right_layout.addWidget(self.tabs, 1)
 
         splitter.addWidget(right_panel)
-        splitter.setSizes([340, 980])
+        splitter.setSizes([320, 1040])
 
         # --- Bottom Status & Export Bar ---
         bottom_bar = QHBoxLayout()
@@ -548,7 +569,6 @@ class MainWindow(QMainWindow):
             f"Loaded {len(clips)} videos. Generating 3-frame previews in background..."
         )
 
-        # Generate 3-frame filmstrips asynchronously
         self.thumb_worker = ThumbWorker(clips)
         self.thumb_worker.thumb_ready.connect(self._on_thumb_ready)
         self.thumb_worker.finished.connect(
@@ -562,9 +582,14 @@ class MainWindow(QMainWindow):
         card = self.visible_cards.get(clip_path)
         if card is not None:
             try:
-                card.update_thumbnails(thumb_paths)
+                card.update_thumbnails(thumb_paths, loaded=True)
             except RuntimeError:
                 pass
+
+    def on_strict_fps_changed(self) -> None:
+        self.refresh_sidebar()
+        self.render_current_group()
+        self.update_export_summary()
 
     def rebuild_groups_from_filter(self) -> None:
         if not self.all_clips:
@@ -601,7 +626,6 @@ class MainWindow(QMainWindow):
         return misc
 
     def refresh_sidebar(self) -> None:
-        # Keep non-misc groups sorted by earliest clip date, Misc pinned at bottom
         normal = [g for g in self.groups if not g.is_misc and g.clips]
         normal.sort(key=lambda g: min(c.creation_dt for c in g.clips))
         misc = self._get_misc_group()
@@ -613,7 +637,7 @@ class MainWindow(QMainWindow):
         select_row = 0
         for idx, grp in enumerate(self.groups):
             l_cnt, p_cnt = grp.count_by_orientation()
-            tag = "⚡ Split" if grp.has_mismatches() else "✓ Clean"
+            tag = "⚡ Split" if grp.has_mismatches(self.strict_fps) else "✓ Clean"
             if not grp.clips:
                 tag = "Empty"
             skip_prefix = "[SKIP] " if not grp.included else ""
@@ -762,8 +786,8 @@ class MainWindow(QMainWindow):
             self.port_scroll.setWidget(QWidget())
             return
 
-        l_sgs = grp.get_subgroups("Landscape")
-        p_sgs = grp.get_subgroups("Portrait")
+        l_sgs = grp.get_subgroups("Landscape", self.strict_fps)
+        p_sgs = grp.get_subgroups("Portrait", self.strict_fps)
         l_cnt, p_cnt = grp.count_by_orientation()
 
         self.group_title_lbl.setText(
@@ -804,7 +828,7 @@ class MainWindow(QMainWindow):
         if has_split:
             notice = QLabel(
                 f"⚡ Auto-split into {len(subgroups)} lossless sub-groups so differing specs "
-                f"(resolution, FPS, HDR, or 180° rotation) merge cleanly with zero re-encoding."
+                f"(such as opposite 90° vs 270° rotation, resolution, HDR, or Slo-Mo) merge without upside-down clips or re-encoding."
             )
             notice.setWordWrap(True)
             notice.setStyleSheet(
@@ -821,31 +845,30 @@ class MainWindow(QMainWindow):
             sg_layout.setContentsMargins(12, 10, 12, 10)
             sg_layout.setSpacing(8)
 
-            # Sub-group header
-            hdr = QHBoxLayout()
+            # Sub-group header (2 clean rows so badges & counts never clip)
+            hdr_top = QHBoxLayout()
             cb = QCheckBox(f"Output: {out_name}")
             cb.setStyleSheet("font-weight: 600; font-size: 13px;")
             cb.setChecked(sg.included)
             cb.toggled.connect(
                 lambda checked, g=grp, o=orientation, s=sg.spec: self._toggle_subgroup(g, o, s, checked)
             )
-
-            spec_badge = QLabel(sg.spec.human_label)
-            spec_badge.setObjectName("badgeWarn" if has_split and idx > 0 else "badgeSpec")
-
             stats_lbl = QLabel(
                 f"{len(sg.clips)} clip{'s' if len(sg.clips) != 1 else ''} · "
                 f"{format_duration(sg.total_duration)} · {format_size(sg.total_size)}"
             )
             stats_lbl.setObjectName("mutedText")
+            hdr_top.addWidget(cb, 1)
+            hdr_top.addWidget(stats_lbl)
+            sg_layout.addLayout(hdr_top)
 
-            hdr.addWidget(cb)
-            hdr.addStretch()
-            hdr.addWidget(spec_badge)
-            hdr.addWidget(stats_lbl)
-            sg_layout.addLayout(hdr)
+            hdr_sub = QHBoxLayout()
+            spec_badge = QLabel(sg.badge_label)
+            spec_badge.setObjectName("badgeWarn" if has_split and idx > 0 else "badgeSpec")
+            hdr_sub.addWidget(spec_badge)
+            hdr_sub.addStretch()
+            sg_layout.addLayout(hdr_sub)
 
-            # Video clip cards
             for clip in sg.clips:
                 card = ClipCard(clip, is_in_misc=grp.is_misc)
                 card.play_clicked.connect(self.play_clip)
@@ -877,7 +900,6 @@ class MainWindow(QMainWindow):
             current_group.clips.remove(clip)
 
         if current_group.is_misc:
-            # Restore clip to its original day group
             target = next(
                 (g for g in self.groups if not g.is_misc and g.name == clip.original_day),
                 None,
@@ -949,7 +971,7 @@ class MainWindow(QMainWindow):
             if not grp.included or not grp.clips:
                 continue
             for orientation in ("Landscape", "Portrait"):
-                sgs = grp.get_subgroups(orientation)
+                sgs = grp.get_subgroups(orientation, self.strict_fps)
                 for idx, sg in enumerate(sgs):
                     if not sg.included or not sg.clips:
                         continue

@@ -14,7 +14,7 @@ from typing import Callable, Optional
 
 VIDEO_EXTENSIONS = {".mov", ".mp4", ".m4v"}
 NO_WINDOW = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-THUMB_CACHE_DIR = Path(tempfile.gettempdir()) / "iphone_lossless_merger_thumbs"
+THUMB_CACHE_DIR = Path(tempfile.gettempdir()) / "iphone_lossless_merger_thumbs_v2"
 THUMB_CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
 
@@ -32,13 +32,31 @@ class SpecKey:
     coded_w: int
     coded_h: int
     rotation: int          # Normalized to 0, 90, 180, 270
-    fps_bucket: int        # Standard iPhone rate bucket (24, 30, 60, 120, 240)
+    fps_bucket: int        # 0 = standard VFR (24-60fps), or exact bucket (30, 60, 120, 240)
     pix_fmt: str
     hdr: bool
     has_audio: bool
     a_codec: str
     a_channels: int
     a_sample_rate: int
+
+    def for_grouping(self, strict_fps: bool) -> SpecKey:
+        """Allow standard iPhone VFR (<=65fps) to merge unless strict_fps is enabled."""
+        if strict_fps or self.fps_bucket > 65:
+            return self
+        return SpecKey(
+            v_codec=self.v_codec,
+            coded_w=self.coded_w,
+            coded_h=self.coded_h,
+            rotation=self.rotation,
+            fps_bucket=0,
+            pix_fmt=self.pix_fmt,
+            hdr=self.hdr,
+            has_audio=self.has_audio,
+            a_codec=self.a_codec,
+            a_channels=self.a_channels,
+            a_sample_rate=self.a_sample_rate,
+        )
 
     @property
     def resolution_label(self) -> str:
@@ -54,6 +72,16 @@ class SpecKey:
         return f"{self.coded_w}x{self.coded_h}"
 
     @property
+    def rotation_label(self) -> str:
+        if self.rotation == 270:
+            return "Rot 270° (-90°)"
+        if self.rotation == 90:
+            return "Rot 90° (+90°)"
+        if self.rotation == 180:
+            return "Rot 180° (Flipped)"
+        return "Rot 0°"
+
+    @property
     def mp4_compatible(self) -> bool:
         if self.v_codec.lower().startswith("prores"):
             return False
@@ -65,14 +93,14 @@ class SpecKey:
     def target_ext(self) -> str:
         return "mp4" if self.mp4_compatible else "mov"
 
-    @property
-    def human_label(self) -> str:
+    def human_label(self, fps_override: Optional[str] = None) -> str:
+        fps_str = fps_override or ("VFR" if self.fps_bucket == 0 else f"{self.fps_bucket}fps")
         parts = [
             f"{self.resolution_label} ({self.coded_w}x{self.coded_h})",
-            f"{self.fps_bucket}fps",
+            fps_str,
             self.v_codec.upper(),
             "HDR" if self.hdr else "SDR",
-            f"Rot {self.rotation}°",
+            self.rotation_label,
         ]
         if self.has_audio:
             parts.append(f"{self.a_codec.upper()} {self.a_channels}ch {self.a_sample_rate // 1000}kHz")
@@ -84,9 +112,10 @@ class SpecKey:
 
     @property
     def file_slug(self) -> str:
+        fps_tag = "VFR" if self.fps_bucket == 0 else f"{self.fps_bucket}fps"
         hdr_tag = "HDR" if self.hdr else "SDR"
         audio_tag = f"{self.a_codec}{self.a_channels}ch" if self.has_audio else "noaudio"
-        return f"{self.resolution_label}_{self.fps_bucket}fps_{self.v_codec}_{hdr_tag}_r{self.rotation}_{audio_tag}"
+        return f"{self.resolution_label}_{fps_tag}_{self.v_codec}_{hdr_tag}_r{self.rotation}_{audio_tag}"
 
 
 @dataclass
@@ -99,9 +128,11 @@ class VideoClip:
     orientation: str       # "Landscape" or "Portrait"
     display_w: int
     display_h: int
+    avg_fps: float
     spec: SpecKey
     original_day: str      # "YYYY-MM-DD"
     thumb_paths: list[Optional[Path]] = field(default_factory=lambda: [None, None, None])
+    thumbs_loaded: bool = False
 
 
 @dataclass
@@ -118,6 +149,17 @@ class SubGroup:
     @property
     def total_duration(self) -> float:
         return sum(c.duration for c in self.clips)
+
+    @property
+    def fps_summary(self) -> str:
+        buckets = sorted({c.spec.fps_bucket for c in self.clips})
+        if len(buckets) == 1:
+            return f"{buckets[0]}fps"
+        return f"{buckets[0]}–{buckets[-1]}fps VFR"
+
+    @property
+    def badge_label(self) -> str:
+        return self.spec.human_label(fps_override=self.fps_summary)
 
 
 @dataclass
@@ -141,11 +183,12 @@ class VideoGroup:
             return f"Misc_{dates[0]}_to_{dates[-1]}"
         return self.name
 
-    def get_subgroups(self, orientation: str) -> list[SubGroup]:
+    def get_subgroups(self, orientation: str, strict_fps: bool = False) -> list[SubGroup]:
         buckets: dict[SpecKey, list[VideoClip]] = {}
         for clip in self.clips:
             if clip.orientation == orientation:
-                buckets.setdefault(clip.spec, []).append(clip)
+                key = clip.spec.for_grouping(strict_fps)
+                buckets.setdefault(key, []).append(clip)
 
         subgroups: list[SubGroup] = []
         for spec, items in buckets.items():
@@ -165,15 +208,11 @@ class VideoGroup:
     def total_size(self) -> int:
         return sum(c.size_bytes for c in self.clips)
 
-    def has_mismatches(self) -> bool:
-        return len(self.get_subgroups("Landscape")) > 1 or len(self.get_subgroups("Portrait")) > 1
-
-    def planned_part_count(self) -> int:
-        if not self.included:
-            return 0
-        l_parts = sum(1 for sg in self.get_subgroups("Landscape") if sg.included)
-        p_parts = sum(1 for sg in self.get_subgroups("Portrait") if sg.included)
-        return l_parts + p_parts
+    def has_mismatches(self, strict_fps: bool = False) -> bool:
+        return (
+            len(self.get_subgroups("Landscape", strict_fps)) > 1
+            or len(self.get_subgroups("Portrait", strict_fps)) > 1
+        )
 
 
 def sanitize_filename(name: str) -> str:
@@ -200,7 +239,7 @@ def format_duration(seconds: float) -> str:
     return f"{mins}:{secs:02d}"
 
 
-def _parse_fps_bucket(stream: dict) -> int:
+def _parse_fps(stream: dict) -> tuple[float, int]:
     for key in ("avg_frame_rate", "r_frame_rate"):
         raw = stream.get(key, "0/0")
         if "/" in raw:
@@ -210,21 +249,21 @@ def _parse_fps_bucket(stream: dict) -> int:
                 if den > 0 and num > 0:
                     fps = num / den
                     if fps <= 25.5:
-                        return 24
+                        return fps, 24
                     if fps <= 35.0:
-                        return 30
+                        return fps, 30
                     if fps <= 52.0:
-                        return 50
+                        return fps, 50
                     if fps <= 65.0:
-                        return 60
+                        return fps, 60
                     if fps <= 135.0:
-                        return 120
+                        return fps, 120
                     if fps <= 260.0:
-                        return 240
-                    return int(round(fps))
+                        return fps, 240
+                    return fps, int(round(fps))
             except ValueError:
                 pass
-    return 30
+    return 30.0, 30
 
 
 def _extract_rotation(stream: dict) -> int:
@@ -235,11 +274,11 @@ def _extract_rotation(stream: dict) -> int:
                 return int(round(float(side["rotation"]))) % 360
             except (ValueError, TypeError):
                 pass
-    # 2. Fallback to legacy stream tags
+    # 2. Fallback to legacy stream tags (sign convention is opposite of displaymatrix)
     tags = stream.get("tags", {})
     if "rotate" in tags:
         try:
-            return int(round(float(tags["rotate"]))) % 360
+            return (-int(round(float(tags["rotate"])))) % 360
         except (ValueError, TypeError):
             pass
     return 0
@@ -248,7 +287,6 @@ def _extract_rotation(stream: dict) -> int:
 def _parse_creation_datetime(fmt: dict, path: Path) -> datetime:
     tags = {k.lower(): v for k, v in fmt.get("tags", {}).items()}
 
-    # Prefer Apple QuickTime creationdate (preserves local timezone where shot)
     apple_date = tags.get("com.apple.quicktime.creationdate")
     if apple_date:
         try:
@@ -257,7 +295,6 @@ def _parse_creation_datetime(fmt: dict, path: Path) -> datetime:
         except ValueError:
             pass
 
-    # Fallback to container creation_time (usually UTC -> convert to local time)
     utc_date = tags.get("creation_time")
     if utc_date:
         try:
@@ -266,7 +303,6 @@ def _parse_creation_datetime(fmt: dict, path: Path) -> datetime:
         except ValueError:
             pass
 
-    # Final fallback: filesystem modified timestamp
     return datetime.fromtimestamp(path.stat().st_mtime)
 
 
@@ -327,13 +363,14 @@ def probe_video(path: Path) -> Optional[VideoClip]:
 
     color_transfer = (v_stream.get("color_transfer") or "").lower()
     hdr = color_transfer in ("arib-std-b67", "smpte2084")
+    avg_fps, fps_bucket = _parse_fps(v_stream)
 
     spec = SpecKey(
         v_codec=(v_stream.get("codec_name") or "unknown").lower(),
         coded_w=coded_w,
         coded_h=coded_h,
         rotation=rotation,
-        fps_bucket=_parse_fps_bucket(v_stream),
+        fps_bucket=fps_bucket,
         pix_fmt=(v_stream.get("pix_fmt") or "unknown").lower(),
         hdr=hdr,
         has_audio=a_stream is not None,
@@ -352,6 +389,7 @@ def probe_video(path: Path) -> Optional[VideoClip]:
         orientation=orientation,
         display_w=disp_w,
         display_h=disp_h,
+        avg_fps=avg_fps,
         spec=spec,
         original_day=creation_dt.strftime("%Y-%m-%d"),
     )
@@ -391,40 +429,37 @@ def build_initial_groups(clips: list[VideoClip]) -> list[VideoGroup]:
 
 
 def generate_clip_thumbnails(clip: VideoClip) -> list[Optional[Path]]:
-    """Extracts 3 keyframe thumbnails (15%, 50%, 85%) cached by file signature."""
+    """Extracts 3 PNG preview frames (15%, 50%, 85%), safe for 10-bit HDR HEVC."""
     stat = clip.path.stat()
-    sig_raw = f"{clip.path.resolve()}|{stat.st_size}|{stat.st_mtime_ns}".encode("utf-8")
+    sig_raw = f"v2|{clip.path.resolve()}|{stat.st_size}|{stat.st_mtime_ns}".encode("utf-8")
     sig = hashlib.sha1(sig_raw).hexdigest()[:16]
 
     fractions = (0.15, 0.50, 0.85)
     results: list[Optional[Path]] = []
     for idx, frac in enumerate(fractions):
-        out_jpg = THUMB_CACHE_DIR / f"{sig}_{idx}.jpg"
-        if out_jpg.exists() and out_jpg.stat().st_size > 0:
-            results.append(out_jpg)
+        out_png = THUMB_CACHE_DIR / f"{sig}_{idx}.png"
+        if out_png.exists() and out_png.stat().st_size > 0:
+            results.append(out_png)
             continue
 
         seek_sec = max(0.0, clip.duration * frac) if clip.duration > 0.6 else 0.0
         cmd = [
-            "ffmpeg",
-            "-y",
-            "-v", "error",
+            "ffmpeg", "-y", "-v", "error",
             "-ss", f"{seek_sec:.3f}",
             "-i", str(clip.path),
+            "-map", "0:v:0",
             "-frames:v", "1",
-            "-vf", "scale=240:-2",
-            "-q:v", "5",
-            str(out_jpg),
+            "-vf", "scale=240:180:force_original_aspect_ratio=decrease,format=rgb24",
+            str(out_png),
         ]
         try:
-            subprocess.run(cmd, capture_output=True, timeout=15, creationflags=NO_WINDOW)
-            results.append(out_jpg if out_jpg.exists() and out_jpg.stat().st_size > 0 else None)
+            res = subprocess.run(cmd, capture_output=True, timeout=20, creationflags=NO_WINDOW)
+            results.append(out_png if res.returncode == 0 and out_png.exists() and out_png.stat().st_size > 0 else None)
         except Exception:
             results.append(None)
 
     clip.thumb_paths = results
     return results
-
 
 def build_output_filename(
     group: VideoGroup,
@@ -490,14 +525,12 @@ def export_subgroup(
         list_file = tmp_path / "concat_list.txt"
         meta_file = tmp_path / "chapters.ffmeta"
 
-        # Build FFmpeg concat file (forward slashes avoid Windows escape bugs)
         lines: list[str] = []
         for clip in subgroup.clips:
             posix_str = clip.path.resolve().as_posix().replace("'", "'\\''")
             lines.append(f"file '{posix_str}'")
         list_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-        # Build FFMETADATA1 chapters (one chapter per source clip)
         earliest_iso = subgroup.clips[0].creation_dt.strftime("%Y-%m-%dT%H:%M:%S")
         meta_lines = [
             ";FFMETADATA1",
@@ -532,7 +565,6 @@ def export_subgroup(
             "-map_chapters", "1",
             "-c", "copy",
         ]
-        # Apple/QuickTime/TV HEVC tag for MP4
         if subgroup.spec.v_codec == "hevc" and output_path.suffix.lower() == ".mp4":
             cmd.extend(["-tag:v", "hvc1"])
         cmd.extend(["-movflags", "+faststart", str(output_path)])
