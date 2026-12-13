@@ -7,7 +7,8 @@ import re
 import shutil
 import subprocess
 import tempfile
-from dataclasses import dataclass, field
+import uuid
+from dataclasses import asdict, dataclass, field
 from datetime import date, datetime
 from pathlib import Path
 from typing import Callable, Iterable, Optional
@@ -697,6 +698,323 @@ def build_initial_groups(
     min_clips_per_day: int = 5,
 ) -> list[VideoGroup]:
     return build_groups(clips, mode=mode, min_clips_per_day=min_clips_per_day)
+
+
+def _unique_group_id(base_id: str, used_ids: set[str]) -> str:
+    if base_id not in used_ids:
+        return base_id
+    while True:
+        cand = f"{base_id}_{uuid.uuid4().hex[:6]}"
+        if cand not in used_ids:
+            return cand
+
+
+def _unique_group_name(base_name: str, used_names: set[str]) -> str:
+    if base_name not in used_names:
+        return base_name
+    idx = 2
+    while f"{base_name} #{idx}" in used_names:
+        idx += 1
+    return f"{base_name} #{idx}"
+
+
+def add_clips_to_groups(
+    existing_groups: list[VideoGroup],
+    new_clips: list[VideoClip],
+    mode: str,
+    min_clips_per_day: int,
+    folder_name: str,
+    strategy: str,
+) -> list[VideoGroup]:
+    """Incrementally adds new_clips into existing_groups without resetting manual edits.
+
+    strategy:
+      - "separate": new clips form their own tagged groups alongside existing groups.
+      - "merge": new clips join matching existing day/month groups; unmatched form new groups.
+    """
+    groups = list(existing_groups)
+    misc = next((g for g in groups if g.is_misc), None)
+    if misc is None:
+        misc = VideoGroup(group_id="misc", name="Misc", is_misc=True, clips=[])
+        groups.append(misc)
+
+    if not new_clips:
+        return groups
+
+    norm_mode = _normalize_grouping_mode(mode)
+    used_ids = {g.group_id for g in groups}
+    used_names = {g.display_name for g in groups}
+
+    if strategy == "separate":
+        fresh = [
+            g for g in build_groups(new_clips, mode=norm_mode, min_clips_per_day=min_clips_per_day)
+            if not g.is_misc and g.clips
+        ]
+        tag = folder_name.strip() or "New"
+        for ng in fresh:
+            ng.group_id = _unique_group_id(f"sep_{ng.group_id}", used_ids)
+            used_ids.add(ng.group_id)
+            ng.name = _unique_group_name(f"{ng.name} ({tag})", used_names)
+            used_names.add(ng.name)
+            groups.append(ng)
+    else:
+        day_lookup: dict[str, VideoGroup] = {}
+        month_lookup: dict[str, VideoGroup] = {}
+        for g in groups:
+            if g.is_misc:
+                continue
+            if g.group_id.startswith("day_") and len(g.name) == 10:
+                day_lookup.setdefault(g.name, g)
+            elif g.group_id.startswith("month_misc_"):
+                ym = g.group_id[len("month_misc_"):][:7]
+                month_lookup.setdefault(ym, g)
+
+        touched: set[str] = set()
+        unmatched: list[VideoClip] = []
+        for clip in new_clips:
+            day = clip.original_day
+            ym = day[:7]
+            if day in day_lookup:
+                day_lookup[day].clips.append(clip)
+                touched.add(day_lookup[day].group_id)
+            elif norm_mode == "smart_month" and ym in month_lookup:
+                month_lookup[ym].clips.append(clip)
+                touched.add(month_lookup[ym].group_id)
+            else:
+                unmatched.append(clip)
+
+        for g in groups:
+            if g.group_id in touched:
+                g.clips.sort(key=lambda c: (c.creation_dt, c.filename))
+
+        if unmatched:
+            fresh = [
+                g for g in build_groups(unmatched, mode=norm_mode, min_clips_per_day=min_clips_per_day)
+                if not g.is_misc and g.clips
+            ]
+            for ng in fresh:
+                existing_match = next(
+                    (g for g in groups if not g.is_misc and (g.group_id == ng.group_id or g.name == ng.name)),
+                    None,
+                )
+                if existing_match is not None:
+                    existing_match.clips.extend(ng.clips)
+                    existing_match.clips.sort(key=lambda c: (c.creation_dt, c.filename))
+                else:
+                    ng.group_id = _unique_group_id(ng.group_id, used_ids)
+                    used_ids.add(ng.group_id)
+                    ng.name = _unique_group_name(ng.name, used_names)
+                    used_names.add(ng.name)
+                    groups.append(ng)
+
+    normal = [g for g in groups if not g.is_misc and g.clips]
+    normal.sort(key=lambda g: min(c.creation_dt for c in g.clips))
+    return normal + [misc]
+
+
+@dataclass
+class SessionData:
+    source_folders: list[Path]
+    output_dir: Optional[Path]
+    all_clips: list[VideoClip]
+    groups: list[VideoGroup]
+    current_group_id: Optional[str]
+    grouping_mode: str
+    threshold: int
+    hide_short: bool
+    strict_fps: bool
+    has_manual_edits: bool
+    missing_paths: list[str] = field(default_factory=list)
+
+
+def _clip_to_dict(clip: VideoClip) -> dict:
+    try:
+        mtime_ns = clip.path.stat().st_mtime_ns
+    except OSError:
+        mtime_ns = 0
+    return {
+        "path": str(clip.path),
+        "filename": clip.filename,
+        "size_bytes": clip.size_bytes,
+        "mtime_ns": mtime_ns,
+        "duration": clip.duration,
+        "creation_dt": clip.creation_dt.isoformat(),
+        "orientation": clip.orientation,
+        "display_w": clip.display_w,
+        "display_h": clip.display_h,
+        "avg_fps": clip.avg_fps,
+        "spec": asdict(clip.spec),
+        "original_day": clip.original_day,
+        "camera_source": clip.camera_source,
+        "date_source": clip.date_source,
+    }
+
+
+def _clip_from_dict(data: dict) -> Optional[VideoClip]:
+    p = Path(data["path"])
+    if not p.is_file():
+        return None
+    try:
+        st = p.stat()
+    except OSError:
+        return None
+
+    saved_size = data.get("size_bytes")
+    saved_mtime = data.get("mtime_ns", 0)
+    if st.st_size == saved_size and (saved_mtime == 0 or st.st_mtime_ns == saved_mtime):
+        try:
+            spec = SpecKey(**data["spec"])
+            dt = datetime.fromisoformat(data["creation_dt"])
+            return VideoClip(
+                path=p,
+                filename=data.get("filename", p.name),
+                size_bytes=int(saved_size),
+                duration=float(data["duration"]),
+                creation_dt=dt,
+                orientation=data["orientation"],
+                display_w=int(data["display_w"]),
+                display_h=int(data["display_h"]),
+                avg_fps=float(data["avg_fps"]),
+                spec=spec,
+                original_day=data.get("original_day", dt.strftime("%Y-%m-%d")),
+                camera_source=data.get("camera_source", "Other"),
+                date_source=data.get("date_source", "Metadata"),
+            )
+        except (KeyError, TypeError, ValueError):
+            pass
+
+    return probe_video(p)
+
+
+def save_session(
+    session_path: Path,
+    *,
+    source_folders: list[Path],
+    output_dir: Optional[Path],
+    all_clips: list[VideoClip],
+    groups: list[VideoGroup],
+    current_group_id: Optional[str],
+    grouping_mode: str,
+    threshold: int,
+    hide_short: bool,
+    strict_fps: bool,
+    has_manual_edits: bool,
+) -> None:
+    """Persists source folders, probed clip metadata, and manual group edits to JSON."""
+    payload = {
+        "version": 1,
+        "saved_at": datetime.now().isoformat(timespec="seconds"),
+        "source_folders": [str(p) for p in source_folders],
+        "output_dir": str(output_dir) if output_dir else None,
+        "settings": {
+            "grouping_mode": _normalize_grouping_mode(grouping_mode),
+            "threshold": int(threshold),
+            "hide_short": bool(hide_short),
+            "strict_fps": bool(strict_fps),
+        },
+        "has_manual_edits": bool(has_manual_edits),
+        "current_group_id": current_group_id,
+        "clips": [_clip_to_dict(c) for c in all_clips],
+        "groups": [
+            {
+                "group_id": g.group_id,
+                "name": g.name,
+                "is_misc": g.is_misc,
+                "custom_name": g.custom_name,
+                "included": g.included,
+                "clip_paths": [str(c.path) for c in g.clips],
+                "excluded_subgroups": [[ori, asdict(spec)] for ori, spec in g.excluded_subgroups],
+            }
+            for g in groups
+        ],
+    }
+    session_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+
+def load_session(session_path: Path) -> SessionData:
+    """Restores a saved session JSON without re-probing unchanged files."""
+    raw = json.loads(session_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict) or raw.get("version") != 1:
+        raise ValueError("Unsupported or invalid session file format.")
+
+    all_clips: list[VideoClip] = []
+    clip_by_key: dict[str, VideoClip] = {}
+    missing_paths: list[str] = []
+
+    for c_dict in raw.get("clips", []):
+        clip = _clip_from_dict(c_dict)
+        if clip is None:
+            missing_paths.append(str(c_dict.get("path", "")))
+            continue
+        key = _normalize_path_key(clip.path)
+        if key not in clip_by_key:
+            clip_by_key[key] = clip
+            all_clips.append(clip)
+    all_clips.sort(key=lambda c: (c.creation_dt, c.filename))
+
+    groups: list[VideoGroup] = []
+    for g_dict in raw.get("groups", []):
+        g_clips: list[VideoClip] = []
+        seen_in_grp: set[str] = set()
+        for cp in g_dict.get("clip_paths", []):
+            key = _normalize_path_key(Path(cp))
+            clip = clip_by_key.get(key)
+            if clip is not None and key not in seen_in_grp:
+                seen_in_grp.add(key)
+                g_clips.append(clip)
+        g_clips.sort(key=lambda c: (c.creation_dt, c.filename))
+
+        excluded: set[tuple[str, SpecKey]] = set()
+        for item in g_dict.get("excluded_subgroups", []):
+            if isinstance(item, (list, tuple)) and len(item) == 2:
+                ori, spec_d = item
+                try:
+                    excluded.add((str(ori), SpecKey(**spec_d)))
+                except TypeError:
+                    pass
+
+        is_misc = bool(g_dict.get("is_misc", False))
+        if not is_misc and not g_clips:
+            continue
+
+        groups.append(
+            VideoGroup(
+                group_id=str(g_dict["group_id"]),
+                name=str(g_dict["name"]),
+                is_misc=is_misc,
+                custom_name=bool(g_dict.get("custom_name", False)),
+                included=bool(g_dict.get("included", True)),
+                clips=g_clips,
+                excluded_subgroups=excluded,
+            )
+        )
+
+    misc = next((g for g in groups if g.is_misc), None)
+    if misc is None:
+        misc = VideoGroup(group_id="misc", name="Misc", is_misc=True, clips=[])
+    normal = [g for g in groups if not g.is_misc and g.clips]
+    normal.sort(key=lambda g: min(c.creation_dt for c in g.clips))
+    ordered_groups = normal + [misc]
+
+    settings = raw.get("settings", {})
+    out_raw = raw.get("output_dir")
+    cur_gid = raw.get("current_group_id")
+    if cur_gid not in {g.group_id for g in ordered_groups}:
+        cur_gid = ordered_groups[0].group_id if ordered_groups else None
+
+    return SessionData(
+        source_folders=[Path(p) for p in raw.get("source_folders", [])],
+        output_dir=Path(out_raw) if out_raw else None,
+        all_clips=all_clips,
+        groups=ordered_groups,
+        current_group_id=cur_gid,
+        grouping_mode=_normalize_grouping_mode(str(settings.get("grouping_mode", "smart_month"))),
+        threshold=max(2, min(20, int(settings.get("threshold", 5)))),
+        hide_short=bool(settings.get("hide_short", True)),
+        strict_fps=bool(settings.get("strict_fps", True)),
+        has_manual_edits=bool(raw.get("has_manual_edits", False)),
+        missing_paths=missing_paths,
+    )
 
 
 def _run_thumb_ffmpeg(cmd: list[str], out_png: Path, timeout: int = 15) -> bool:

@@ -5,6 +5,7 @@ import shutil
 import sys
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
@@ -40,9 +41,11 @@ from PySide6.QtWidgets import (
 from engine import (
     GROUPING_MODES,
     ExportResult,
+    SessionData,
     SubGroup,
     VideoClip,
     VideoGroup,
+    add_clips_to_groups,
     build_groups,
     build_output_filename,
     check_ffmpeg_tools,
@@ -50,6 +53,8 @@ from engine import (
     format_duration,
     format_size,
     generate_clip_thumbnails,
+    load_session,
+    save_session,
     scan_folder,
 )
 
@@ -260,12 +265,18 @@ QProgressBar::chunk {
 
 class ScanWorker(QThread):
     progress = Signal(int, int, str)
-    finished_scan = Signal(object, list)
+    finished_scan = Signal(object, list, str)
 
-    def __init__(self, folder: Path, existing_paths: Optional[set[Path]] = None):
+    def __init__(
+        self,
+        folder: Path,
+        existing_paths: Optional[set[Path]] = None,
+        strategy: str = "regroup",
+    ):
         super().__init__()
         self.folder = folder
         self.existing_paths = existing_paths or set()
+        self.strategy = strategy
 
     def run(self) -> None:
         clips = scan_folder(
@@ -273,7 +284,7 @@ class ScanWorker(QThread):
             progress_cb=lambda i, t, n: self.progress.emit(i, t, n),
             existing_paths=self.existing_paths,
         )
-        self.finished_scan.emit(self.folder, clips)
+        self.finished_scan.emit(self.folder, clips, self.strategy)
 
 
 class ThumbWorker(QThread):
@@ -468,6 +479,7 @@ class MainWindow(QMainWindow):
         self.visible_cards: dict[str, ClipCard] = {}
         self.selected_clip_keys: set[str] = set()
         self.has_manual_edits: bool = False
+        self.last_session_path: Optional[Path] = None
         self._last_grouping_idx: int = 0
         self._last_threshold: int = 5
 
@@ -574,9 +586,20 @@ class MainWindow(QMainWindow):
         self.reset_btn.setEnabled(False)
         self.reset_btn.clicked.connect(self.confirm_reset_groups)
 
+        self.save_session_btn = QPushButton("Save Session...")
+        self.save_session_btn.setEnabled(False)
+        self.save_session_btn.setToolTip("Save loaded folders, groups, Misc, and exclusions to a JSON file")
+        self.save_session_btn.clicked.connect(self.save_session_dialog)
+
+        self.load_session_btn = QPushButton("Load Session...")
+        self.load_session_btn.setToolTip("Restore a previously saved organizing session without re-scanning")
+        self.load_session_btn.clicked.connect(self.load_session_dialog)
+
         controls_bar.addWidget(self.skip_short_cb)
         controls_bar.addWidget(self.strict_fps_cb)
         controls_bar.addWidget(self.reset_btn)
+        controls_bar.addWidget(self.save_session_btn)
+        controls_bar.addWidget(self.load_session_btn)
         main_layout.addLayout(controls_bar)
 
         # --- Main Splitter ---
@@ -709,6 +732,8 @@ class MainWindow(QMainWindow):
         self.out_btn.setEnabled(not busy)
         self.clear_all_btn.setEnabled(not busy and (has_clips or bool(self.source_folders)))
         self.reset_btn.setEnabled(not busy and has_clips)
+        self.save_session_btn.setEnabled(not busy and has_clips)
+        self.load_session_btn.setEnabled(not busy)
         self.group_mode_combo.setEnabled(not busy)
         self.threshold_spin.setEnabled(not busy and self.grouping_mode != "by_day")
         self.skip_short_cb.setEnabled(not busy)
@@ -732,6 +757,7 @@ class MainWindow(QMainWindow):
         else:
             self.src_summary_lbl.setToolTip("No source folders added yet")
         self.clear_all_btn.setEnabled(n_folders > 0 or n_clips > 0)
+        self.save_session_btn.setEnabled(n_clips > 0)
 
     def _retire_thumb_worker(self) -> None:
         if self.thumb_worker and self.thumb_worker.isRunning():
@@ -749,20 +775,49 @@ class MainWindow(QMainWindow):
             self._retiring_thumb_workers.append(old)
             self.thumb_worker = None
 
-    def add_source_folder(self) -> None:
-        if self.has_manual_edits:
-            reply = QMessageBox.question(
-                self,
-                "Add Source Folder",
-                "You have manual group edits. Adding another folder will regroup all loaded clips chronologically.\n\nContinue?",
-            )
-            if reply != QMessageBox.StandardButton.Yes:
-                return
+    def _ask_add_folder_strategy(self, folder: Path) -> Optional[str]:
+        msg = QMessageBox(self)
+        msg.setIcon(QMessageBox.Icon.Question)
+        msg.setWindowTitle("Add Source Folder")
+        msg.setText(
+            f"You have manual group edits.\n"
+            f"How should videos from '{folder.name}' be added?"
+        )
+        msg.setInformativeText(
+            "• Add as Separate Groups: Keeps all existing groups & Misc untouched; puts new clips in tagged groups you can merge later.\n"
+            "• Merge into Matching Groups: Keeps your edits & Misc; adds new clips into matching day/month groups.\n"
+            "• Regroup Everything Fresh: Resets manual edits and regroups all clips chronologically."
+        )
+        sep_btn = msg.addButton("Add as Separate Groups", QMessageBox.ButtonRole.AcceptRole)
+        merge_btn = msg.addButton("Merge into Matching Groups", QMessageBox.ButtonRole.ActionRole)
+        regroup_btn = msg.addButton("Regroup Everything Fresh", QMessageBox.ButtonRole.DestructiveRole)
+        msg.addButton(QMessageBox.StandardButton.Cancel)
+        msg.setDefaultButton(sep_btn)
+        msg.exec()
 
+        clicked = msg.clickedButton()
+        if clicked == sep_btn:
+            return "separate"
+        if clicked == merge_btn:
+            return "merge"
+        if clicked == regroup_btn:
+            return "regroup"
+        return None
+
+    def add_source_folder(self) -> None:
         chosen = QFileDialog.getExistingDirectory(self, "Add Folder with iPhone / DJI Videos")
         if not chosen:
             return
-        self._start_scan(Path(chosen))
+        folder = Path(chosen)
+
+        strategy = "regroup"
+        if self.has_manual_edits and self.all_clips:
+            chosen_strategy = self._ask_add_folder_strategy(folder)
+            if chosen_strategy is None:
+                return
+            strategy = chosen_strategy
+
+        self._start_scan(folder, strategy=strategy)
 
     def clear_all_sources(self) -> None:
         if self.has_manual_edits:
@@ -781,6 +836,7 @@ class MainWindow(QMainWindow):
         self.current_group_id = None
         self.selected_clip_keys.clear()
         self.has_manual_edits = False
+        self.last_session_path = None
 
         self._update_source_summary()
         self.refresh_sidebar()
@@ -788,6 +844,142 @@ class MainWindow(QMainWindow):
         self.update_export_summary()
         self.reset_btn.setEnabled(False)
         self.status_lbl.setText("Cleared all folders and clips. Original source files are untouched.")
+
+    def save_session_dialog(self) -> None:
+        if not self.all_clips:
+            return
+        default_dir = self.last_session_path.parent if self.last_session_path else (
+            self.output_dir or (self.source_folders[0] if self.source_folders else Path.cwd())
+        )
+        default_name = (
+            self.last_session_path.name
+            if self.last_session_path
+            else f"merger_session_{datetime.now().strftime('%Y%m%d_%H%M')}.json"
+        )
+        chosen, _ = QFileDialog.getSaveFileName(
+            self,
+            "Save Organizing Session",
+            str(default_dir / default_name),
+            "Session Files (*.json)",
+        )
+        if not chosen:
+            return
+        out_path = Path(chosen)
+        if out_path.suffix.lower() != ".json":
+            out_path = out_path.with_suffix(".json")
+        try:
+            save_session(
+                out_path,
+                source_folders=self.source_folders,
+                output_dir=self.output_dir,
+                all_clips=self.all_clips,
+                groups=self.groups,
+                current_group_id=self.current_group_id,
+                grouping_mode=self.grouping_mode,
+                threshold=self.threshold_spin.value(),
+                hide_short=self.skip_short_cb.isChecked(),
+                strict_fps=self.strict_fps,
+                has_manual_edits=self.has_manual_edits,
+            )
+        except Exception as exc:
+            QMessageBox.critical(self, "Save Session Failed", f"Could not save session:\n{exc}")
+            return
+
+        self.last_session_path = out_path
+        self.status_lbl.setText(f"Session saved to {out_path.name}.")
+
+    def load_session_dialog(self) -> None:
+        if self.has_manual_edits:
+            reply = QMessageBox.question(
+                self,
+                "Load Session",
+                "Loading a saved session will replace your current workspace.\n\nContinue?",
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+
+        start_dir = str(
+            self.last_session_path.parent
+            if self.last_session_path
+            else (self.source_folders[0] if self.source_folders else Path.cwd())
+        )
+        chosen, _ = QFileDialog.getOpenFileName(
+            self,
+            "Load Organizing Session",
+            start_dir,
+            "Session Files (*.json)",
+        )
+        if not chosen:
+            return
+
+        session_path = Path(chosen)
+        try:
+            data = load_session(session_path)
+        except Exception as exc:
+            QMessageBox.critical(self, "Load Session Failed", f"Could not load session file:\n{exc}")
+            return
+
+        self._apply_loaded_session(data, session_path)
+
+    def _apply_loaded_session(self, data: SessionData, session_path: Path) -> None:
+        self._retire_thumb_worker()
+        self.source_folders = data.source_folders
+        self.output_dir = data.output_dir
+        if self.output_dir:
+            self.out_label.setText(f"Output: {self.output_dir}")
+        else:
+            self.out_label.setText("Output folder: (will ask before export)")
+
+        self.all_clips = data.all_clips
+        self.groups = data.groups
+        self.current_group_id = data.current_group_id
+        self.selected_clip_keys.clear()
+        self.has_manual_edits = data.has_manual_edits
+        self.last_session_path = session_path
+
+        mode_idx = self.group_mode_combo.findData(data.grouping_mode)
+        if mode_idx < 0:
+            mode_idx = 0
+
+        for widget in (self.group_mode_combo, self.threshold_spin, self.skip_short_cb, self.strict_fps_cb):
+            widget.blockSignals(True)
+        self.group_mode_combo.setCurrentIndex(mode_idx)
+        self.threshold_spin.setValue(data.threshold)
+        self.skip_short_cb.setChecked(data.hide_short)
+        self.strict_fps_cb.setChecked(data.strict_fps)
+        for widget in (self.group_mode_combo, self.threshold_spin, self.skip_short_cb, self.strict_fps_cb):
+            widget.blockSignals(False)
+
+        self._last_grouping_idx = mode_idx
+        self._last_threshold = data.threshold
+        self.threshold_spin.setEnabled(self.grouping_mode != "by_day")
+
+        self._update_source_summary()
+        self.refresh_sidebar()
+        self.render_current_group()
+        self.update_export_summary()
+        self._set_controls_busy(False)
+
+        if data.missing_paths:
+            preview = "\n".join(data.missing_paths[:10])
+            extra = f"\n...and {len(data.missing_paths) - 10} more." if len(data.missing_paths) > 10 else ""
+            QMessageBox.warning(
+                self,
+                "Some Files Missing",
+                f"{len(data.missing_paths)} file(s) from the saved session could not be found on disk and were skipped:\n\n{preview}{extra}",
+            )
+
+        pending_thumbs = [c for c in self.all_clips if not c.thumbs_loaded]
+        if pending_thumbs:
+            self.status_lbl.setText(
+                f"Loaded session '{session_path.name}' ({len(self.all_clips)} videos). Loading cached previews..."
+            )
+            self.thumb_worker = ThumbWorker(pending_thumbs)
+            self.thumb_worker.thumb_ready.connect(self._on_thumb_ready)
+            self.thumb_worker.finished.connect(self._on_thumb_worker_finished)
+            self.thumb_worker.start()
+        else:
+            self.status_lbl.setText(f"Loaded session '{session_path.name}' ({len(self.all_clips)} videos).")
 
     def choose_output_folder(self) -> None:
         chosen = QFileDialog.getExistingDirectory(self, "Select Output Folder for Merged MP4 Files")
@@ -797,14 +989,14 @@ class MainWindow(QMainWindow):
         self.out_label.setText(f"Output: {self.output_dir}")
         self.update_export_summary()
 
-    def _start_scan(self, folder: Path) -> None:
+    def _start_scan(self, folder: Path, strategy: str = "regroup") -> None:
         self._set_controls_busy(True)
         self.progress_bar.setVisible(True)
         self.progress_bar.setRange(0, 0)
         self.status_lbl.setText(f"Recursively scanning {folder.name} with ffprobe...")
 
         existing = {c.path for c in self.all_clips}
-        self.scan_worker = ScanWorker(folder, existing_paths=existing)
+        self.scan_worker = ScanWorker(folder, existing_paths=existing, strategy=strategy)
         self.scan_worker.progress.connect(self._on_scan_progress)
         self.scan_worker.finished_scan.connect(self._on_scan_finished)
         self.scan_worker.start()
@@ -814,7 +1006,12 @@ class MainWindow(QMainWindow):
         self.progress_bar.setValue(current)
         self.status_lbl.setText(f"Inspecting ({current}/{total}): {filename}")
 
-    def _on_scan_finished(self, folder: Path, new_clips: list[VideoClip]) -> None:
+    def _on_scan_finished(
+        self,
+        folder: Path,
+        new_clips: list[VideoClip],
+        strategy: str = "regroup",
+    ) -> None:
         self.progress_bar.setVisible(False)
 
         norm_existing_folders = {os.path.normcase(str(p.resolve())) for p in self.source_folders}
@@ -825,7 +1022,23 @@ class MainWindow(QMainWindow):
                 self.source_folders.append(folder)
             self.all_clips.extend(new_clips)
             self.all_clips.sort(key=lambda c: (c.creation_dt, c.filename))
-            self.rebuild_groups_from_filter()
+
+            if strategy in ("separate", "merge") and self.groups:
+                min_dur = 3.0 if self.skip_short_cb.isChecked() else 0.0
+                filtered_new = [c for c in new_clips if c.duration >= min_dur]
+                self.groups = add_clips_to_groups(
+                    self.groups,
+                    filtered_new,
+                    mode=self.grouping_mode,
+                    min_clips_per_day=self.threshold_spin.value(),
+                    folder_name=folder.name,
+                    strategy=strategy,
+                )
+                self.refresh_sidebar()
+                self.render_current_group()
+                self.update_export_summary()
+            else:
+                self.rebuild_groups_from_filter()
 
         self._update_source_summary()
         self._set_controls_busy(False)
